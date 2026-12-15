@@ -3,6 +3,7 @@
 // searches. Fails soft everywhere: without Playwright/Chromium every function returns null/false.
 import path from 'node:path';
 import fs from 'node:fs';
+import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 
@@ -59,11 +60,23 @@ export async function ensureBrowser() {
 let sandboxed = null; // null until the first launch
 export const browserSandboxed = () => sandboxed;
 const sandboxRefused = e => /sandbox|namespace|clone|Operation not permitted|setuid/i.test(String(e && e.message));
+// Chromium locks its profile with SingletonLock -> "<hostname>-<pid>". A recreated container has a new hostname,
+// so the lock left by the old one looks like another computer and Chromium refuses to start ("Target page,
+// context or browser has been closed"). Only this process opens the profile, so a lock from another host is stale.
+// A lock from this host is left alone: Chromium itself clears it when that pid is gone.
+export function clearStaleLock(dir = profileDir, host = os.hostname()) {
+    let target;
+    try { target = fs.readlinkSync(path.join(dir, 'SingletonLock')); } catch { return false; }
+    if (target.startsWith(host + '-')) return false;
+    for (const f of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) fs.rmSync(path.join(dir, f), { force: true });
+    return true;
+}
 async function launchBoth(pw, args, sandbox) {
     // The full Chromium build, not Playwright's stripped headless shell, which sites can tell apart from a browser.
     // Playwright turns Chromium's sandbox off unless asked (chromiumSandbox).
     const opts = { headless: true, channel: 'chromium', chromiumSandbox: sandbox, args, ignoreDefaultArgs: ['--enable-automation'] };
     if (!chromeUa) { const b = await pw.chromium.launch(opts); chromeUa = uaFor(b.version()); await b.close(); }
+    if (clearStaleLock()) console.log('Removed a browser profile lock left by an earlier container');
     return pw.chromium.launchPersistentContext(profileDir, { ...opts, userAgent: chromeUa });
 }
 async function headlessContext() {

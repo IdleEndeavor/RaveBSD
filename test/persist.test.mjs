@@ -65,4 +65,20 @@ if (process.getuid && process.getuid() !== 0) {
     console.log('unreadable shelf stops the server: ok');
 }
 
+// A browser profile lock left by an earlier container (other hostname) is removed; one from this host is kept.
+{
+    const { clearStaleLock } = await import(`${src}browser.js`);
+    const dir = folder('browser-profile');
+    const lock = (target) => { for (const f of ['SingletonLock', 'SingletonCookie']) fs.rmSync(path.join(dir, f), { force: true });
+        fs.symlinkSync(target, path.join(dir, 'SingletonLock')); fs.symlinkSync('123', path.join(dir, 'SingletonCookie')); };
+    lock('thishost-42');
+    assert.equal(clearStaleLock(dir, 'thishost'), false, 'own host lock kept');
+    assert.ok(fs.lstatSync(path.join(dir, 'SingletonLock')));
+    lock('oldcontainer-192');
+    assert.equal(clearStaleLock(dir, 'thishost'), true, 'other host lock removed');
+    assert.deepEqual(fs.readdirSync(dir), [], 'lock files gone');
+    assert.equal(clearStaleLock(dir, 'thishost'), false, 'no lock: nothing to do');
+    console.log('stale browser lock is cleared: ok');
+}
+
 fs.rmSync(root, { recursive: true, force: true });
