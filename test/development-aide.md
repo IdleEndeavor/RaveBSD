@@ -1,6 +1,6 @@
 # test/ : checks
 
-Plain Node scripts using `node:assert`. No test framework, no network (the access test starts throwaway local servers on spare ports with their own data folders). `npm test` runs them all in order and stops at the first failure; the GitHub workflow runs `npm test` before every image build.
+Plain Node scripts using `node:assert`. No test framework, no network (the access test starts throwaway local servers on spare ports with their own data folders). `npm test` runs them all in order and stops at the first failure. GitHub runs `npm test` on every pull request (`test.yml`) and before every image build (`publish.yml`).
 
 | File | What it checks |
 | --- | --- |
@@ -8,9 +8,11 @@ Plain Node scripts using `node:assert`. No test framework, no network (the acces
 | `sources.test.mjs` | Pure helpers in `src/sources.js`: size parsing (including RoyalLib's Cyrillic units), relevance and ranking with author words, mirror ordering and hedged mirror fetches, timeouts and caching, User-Agent mode, advanced search options. |
 | `rename.test.mjs` | Naming templates in `src/rename.js`: tokens, empty tokens dropping their brackets, author name order, junk tags, unsafe characters and path climbing. |
 | `slum.test.mjs` | Reading SLUM's status page and ordering mirrors by it (`src/slum.js`). |
-| `netguard.test.mjs` | Private, loopback, link-local, carrier-grade NAT and IPv6 forms are refused; public addresses pass (`src/netguard.js`). |
+| `netguard.test.mjs` | Private, loopback, link-local, carrier-grade NAT and IPv6 forms are refused; public addresses pass; `readCapped` stops reading a body at its limit (`src/netguard.js`). |
 | `zip.test.mjs` | A folder zipped by `zipFolder` unpacks with `extractZip`, and an entry naming a path outside the folder is skipped (`src/zip.js`). |
-| `access.test.mjs` | The three access modes end to end: who may reach which route, sign-in, visitors' own shelves, shared copies, quotas and expiry. |
+| `persist.test.mjs` | Saved files (`src/config.js`): a damaged `settings.json` comes back from its `.bak`, one that cannot be read stops the server untouched, a damaged shelf list is set aside. |
+| `torrents.test.mjs` | Torrents across a restart, against a stand-in qBittorrent on a local port: jobs left queued or being filed carry on, a torrent qBittorrent already has is not added twice, watcher rounds never overlap. |
+| `access.test.mjs` | The three access modes end to end: who may reach which route, sign-in and its limits, visitors' own shelves, shared copies, quotas and expiry, allowances, live events ending when a session changes, visitors passing a library's bot check, downloads never sharing a file, files left behind by an earlier try. |
 
 ## How the tests are written
 

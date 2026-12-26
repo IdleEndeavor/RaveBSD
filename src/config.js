@@ -69,7 +69,7 @@ export const DEFAULTS = {
     // anything beyond this browser's own settings), 'family' (everyone signs in; users and admins).
     access: { mode: 'private' },
     // Public instances: what one visitor may keep on the server, and for how long.
-    visitors: { downloads: true, quotaMB: 2048, keepDays: 7, totalMB: 20000 },
+    visitors: { downloads: true, quotaMB: 2048, keepDays: 7, totalMB: 20000, verify: false },
     searching: { view: 'shelf', links: 'direct', length: 'unabridged' },
     saving: { allow: true, auto: false },
     storage: { removeAfterSaved: false, lowSpaceGB: 5 },

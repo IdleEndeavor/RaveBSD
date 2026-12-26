@@ -28,6 +28,17 @@ Click any screenshot to see it full size.
 <tr><td valign="top" align="center" width="25%"><a href="screenshots/phone-shelf.png"><img src="screenshots/thumbs/phone-shelf.jpg" alt="Your shelf"></a><br><sub>Your shelf</sub></td><td valign="top" align="center" width="25%"><a href="screenshots/phone-stats.png"><img src="screenshots/thumbs/phone-stats.jpg" alt="Stats"></a><br><sub>Stats</sub></td><td valign="top" align="center" width="25%"><a href="screenshots/phone-settings.png"><img src="screenshots/thumbs/phone-settings.jpg" alt="Settings"></a><br><sub>Settings</sub></td></tr>
 </table>
 
+## What's new in 2.1
+
+- **Five new libraries.** Standard Ebooks and Wikisource for public-domain books, and Libronera, Ebookelo and Lectulandia for books in Spanish.
+- **Single-file audiobooks get their own folder,** the same one their tracks would go in. Books already on your shelf stay where they are.
+- **Safer saves.** Settings, the shelf list and stats are written in one go and the previous copy is kept beside each file, so a crash or power cut cannot leave them half written. A damaged file comes back from that copy on its own.
+- **Sturdier downloads.** A full or failing disk ends that one download, not the whole server. Two downloads of the same book never write over each other, and torrents carry on after a restart.
+- **Tighter security.** Stricter limits on password guessing, the scripting API readable by other websites only with a key, allowances for visitors on public instances, and a locked-down container (read-only image, fewer privileges).
+- **Visitors can pass a library's bot check** on public instances, if you allow it in the admin panel under Access. They only ever see the check itself.
+- **Fixes from your reports:** the background browser after an update ([#2](https://github.com/IdleEndeavor/RaveBSD/issues/2)), on Windows with WSL ([#6](https://github.com/IdleEndeavor/RaveBSD/issues/6)), downloads missing from the shelf on Windows folders ([#7](https://github.com/IdleEndeavor/RaveBSD/issues/7)), the tab bar covering the advanced search buttons on phones ([#30](https://github.com/IdleEndeavor/RaveBSD/issues/30)), and mirror status from SLUM ([#33](https://github.com/IdleEndeavor/RaveBSD/issues/33)). See [Troubleshooting](#troubleshooting).
+- **Smaller things:** every language the filter knows in advanced search, keyboard focus that stays put on the shelf and in dialogs, and live updates that reconnect on their own.
+
 ## What's new in 2.0
 
 - **A new look.** Results sit on a bookshelf (audiobooks as cassettes), or in a list. Works on phones as well as it does on desktops.
@@ -101,6 +112,25 @@ If `id -u` or `id -g` is not 1000, set `PUID` and `PGID` in `.env` before starti
 
 **qBittorrent and Gluetun** are ready to go in `compose.yaml`: uncomment them and follow the notes there. If you edit `compose.yaml`, `./update.sh` cannot update it when a new version changes it too (it says so and updates the image only). Compose also reads a `compose.override.yaml` next to it, so your own changes can live there instead.
 
+## Troubleshooting
+
+**Windows (Docker Desktop with WSL):** a Windows folder shared into Docker cannot hold the lock file the background browser puts in its profile. RaveBSD then keeps the profile inside the container and says so in `docker compose logs`, so a check you passed is forgotten whenever the container is recreated (an update, for example). To keep it, clone RaveBSD into your WSL home folder instead of a Windows drive, or give the profile its own Docker volume in a `compose.override.yaml`:
+
+```yaml
+services:
+  ravebsd:
+    volumes:
+      - browser-profile:/data/browser-profile
+volumes:
+  browser-profile:
+```
+
+**Books not showing on the shelf?** In `compose.yaml` only the left side of each folder line is yours to change (or set `BOOKS_PATH` and `AUDIOBOOKS_PATH` in `.env`). The right side, `/books` and `/audiobooks`, is where RaveBSD looks inside the container.
+
+**RaveBSD stops at start with "settings.json cannot be read":** the file in your data folder is there but cannot be opened, most often because it belongs to another user after a move (check `PUID` and `PGID` in `.env`). RaveBSD stops rather than start empty and offer first-run setup again. A damaged file is replaced by the copy kept beside it (`settings.json.bak`) on its own, and the damaged one is kept as `settings.json.corrupt-<time>`.
+
+**A library keeps asking for proof that you are a person:** that is the library's bot check, and RaveBSD never solves it for you. Pass it once in the admin panel, under Libraries, and every search on the server uses that pass until the site lets it expire: Z-Library's lasts only minutes, Anna's Archive's much longer. Checks come back more often when the server shares its address with many others (a VPN, Cloudflare WARP). On a public instance, the admin panel can also let visitors pass the check (under Access): they only ever see the check itself.
+
 ## Update
 
 ```
@@ -150,7 +180,7 @@ Pick one at first run, and change it later in the admin panel under Access.
 Notes:
 
 - Admins can sign out every device at once in the admin panel under Access.
-- On a public instance there are no API keys, and folders, logins and addresses stay hidden from visitors.
+- On a public instance there are no API keys, and folders, logins and addresses stay hidden from visitors. Visitors cannot download Z-Library results to the server, as those downloads count against your account's daily limit; they can still open the book on Z-Library.
 - `PUBLIC_INSTANCE=1` in `.env` fixes the instance to public.
 
 ## Access it from outside your home
@@ -171,6 +201,7 @@ Everything RaveBSD saves is in the `data/` folder next to `compose.yaml`, and yo
 | `shelf.json` | The list of books on your shelf |
 | `stats.json` | Download counts per day |
 | `browser-profile/` | The background browser's saved state, including a passed Anna's Archive check |
+| `*.bak` | The previous copy of each file above, used if a file is ever damaged. `settings.json.bak` holds your logins too |
 
 - Nothing is sent anywhere except to the sources you search and the sites your downloads come from. The only other requests are to [SLUM](https://open-slum.org) every 30 minutes for mirror status (switch it off under Libraries), to a public torrent cache (itorrents.org) when you press Torrent file on an audiobook, to GitHub when you press Check now (for updates) and to Project Gutenberg when you press Check connection, both in the admin panel under System. Outside Docker, the background browser is also downloaded once from Playwright when you install. None of them carry your searches.
 - Searches themselves are never saved, and they are not written to the logs. Recent results stay in memory for 10 minutes to speed up repeat searches and are gone after a restart.
@@ -192,9 +223,13 @@ For settings only, the admin panel has a backup file under Privacy and backup: s
 
 All contributions and improvements are welcome: fixes, new sources, translations, design, docs. Open an issue or a pull request on GitHub.
 
-Every folder in the repository has a `development-aide.md` that explains what that part of RaveBSD does, how it connects to the rest, the names worth knowing (files, functions, classes, routes) and the rules it follows. Start with [`src/development-aide.md`](src/development-aide.md) for the server and [`public/js/development-aide.md`](public/js/development-aide.md) for the page. Run `npm test` before sending a change.
+Every folder in the repository has a `development-aide.md` that explains what that part of RaveBSD does, how it connects to the rest, the names worth knowing (files, functions, classes, routes) and the rules it follows. Start with [`src/development-aide.md`](src/development-aide.md) for the server and [`public/js/development-aide.md`](public/js/development-aide.md) for the page. Run `npm test` before sending a change; GitHub also runs it on every pull request.
 
 Thanks to [@matsver](https://github.com/matsver) for the first pull request ([#1](https://github.com/IdleEndeavor/RaveBSD/pull/1)), which updated the LibGen scraper to search by ISBN.
+
+Thanks to [@rodrigobustamante](https://github.com/rodrigobustamante) for pull requests [#11](https://github.com/IdleEndeavor/RaveBSD/pull/11) to [#27](https://github.com/IdleEndeavor/RaveBSD/pull/27): Standard Ebooks, Wikisource, Libronera, Ebookelo and Lectulandia as sources, every library declared once in the code, sturdier downloads, saved files and torrents across restarts, tighter security for sign-ins, the scripting API, the container and outgoing requests, file names in every script, search matching across languages, keyboard focus fixes, and tests on every pull request.
+
+Thanks to [@JahniCodes](https://github.com/JahniCodes) for keeping the phone tab bar off the advanced search sheet ([#31](https://github.com/IdleEndeavor/RaveBSD/pull/31)), [@sweetgiorni](https://github.com/sweetgiorni) for filing single-file audiobooks in their own folder ([#32](https://github.com/IdleEndeavor/RaveBSD/pull/32)) and [@AndreRovira](https://github.com/AndreRovira) for the Playwright update ([#34](https://github.com/IdleEndeavor/RaveBSD/pull/34)).
 
 ## Future plans
 

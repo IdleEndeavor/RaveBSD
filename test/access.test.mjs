@@ -127,6 +127,20 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     assert.equal(filed.length, 2, '"keep both" keeps both, not one written over the other: ' + filed);
     settings.shelves.duplicate = 'skip';
     console.log('downloads never share a file: ok');
+
+    // #7: a file an earlier try left behind (same size, on no shelf) is shelved once; a different one is skipped.
+    const admin2 = { role: 'admin' }, rows = t => jobs.listShelf(admin2).filter(i => i.title === t);
+    const book = (id, title) => ({ id, kind: 'ebook', title, author: 'L', format: 'epub', how: 'direct', owners: [] });
+    const left = path.join(settings.shelves.ebookDir, 'L', 'Left.epub');
+    fs.mkdirSync(path.dirname(left), { recursive: true }); fs.writeFileSync(left, 'x'.repeat(700));
+    const p = (n, body) => { const f = path.join(tmp, n + '.part'); fs.writeFileSync(f, body); return f; };
+    await Promise.all([jobs.fileIt(book('l1', 'Left'), [p('l1', 'x'.repeat(700))]), jobs.fileIt(book('l2', 'Left'), [p('l2', 'x'.repeat(700))])]);
+    assert.equal(rows('Left').length, 1, 'the leftover file is shelved once, even by two downloads at once');
+    fs.writeFileSync(path.join(settings.shelves.ebookDir, 'L', 'Other.epub'), 'y'.repeat(10));
+    const skipped = book('o1', 'Other');
+    await jobs.fileIt(skipped, [p('o1', 'z'.repeat(20))]);
+    assert.equal(rows('Other').length, 0, 'a different file with that name is not taken for the book');
+    console.log('leftover files after a failed try: ok');
 }
 
 // Checks run from timers never reject: a rejection nobody catches would stop the server.
@@ -212,6 +226,17 @@ for (const mode of ['public', 'family']) {
             assert.equal((await s.call('POST', '/api/keys', { body: { label: 'x' }, cookie: s.admin })).status, 403, 'no API keys on a public instance');
             assert.equal((await s.call('GET', '/api/v1/search?q=x')).status, 404, 'no API on a public instance');
             assert.equal((await s.call('POST', '/api/password', { body: { on: false }, cookie: s.admin })).status, 400, 'public keeps its admin');
+            // "Visitors can pass a library's bot check": only while a library waits for one, and only their own window.
+            await s.call('POST', '/api/settings', { body: { visitors: { verify: true } }, cookie: s.admin });
+            const v = { cookie: roles.visitor };
+            assert.deepEqual((await s.call('GET', '/api/status', v)).json.needs, [], 'no library waits for a check');
+            const st = await s.call('POST', '/browser/verify', { ...v, body: { action: 'start', site: 'zlibrary' } });
+            assert.equal(st.status, 409, 'a visitor cannot open the browser when no check is needed');
+            assert.equal((await s.call('GET', '/browser/frame?full=1', v)).status, 404, 'no window of theirs, no picture');
+            assert.equal((await s.call('POST', '/browser/input', { ...v, body: { type: 'click', x: 1, y: 1 } })).status, 400, 'nor input');
+            assert.equal((await s.call('POST', '/browser/verify', { ...v, body: { action: 'stop' } })).json.solved, false, 'stop without a window does nothing');
+            await s.call('POST', '/api/settings', { body: { visitors: { verify: false } }, cookie: s.admin });
+            assert.equal((await s.call('POST', '/browser/verify', { ...v, body: { action: 'stop' } })).status, 403, 'switched off again');
             // Behind a proxy the address is the last X-Forwarded-For entry; the ones before it are the client's to make up.
             const fresh = i => s.call('GET', '/api/session', { headers: { 'X-Forwarded-For': `10.9.${i}.1, 203.0.113.9` } });
             for (let i = 0; i < 10; i++) assert.equal((await fresh(i)).status, 200);

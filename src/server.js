@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream';
 import core, { setUserAgentMode, setCreds, annasStatus, annasVerifyUrl, annasPageState, annasRecheck, zlibStatus, zlibVerifyUrl, zlibPageState, zlibRecheck, mobilismStatus,
     setResultDecorator, setSourcesOff, setSearchGate, sourceHealth, getResult, currentUA, SOURCES } from './sources.js';
-import { setProfileDir, ensureBrowser, browserAvailable, restartBrowser, startVerification, verificationFrame, verificationHtml, verificationInput, stopVerification, reloadVerification, browserSandboxed } from './browser.js';
+import { setProfileDir, ensureBrowser, browserAvailable, restartBrowser, startVerification, verificationFrame, verificationHtml, verificationInput, stopVerification, reloadVerification, browserSandboxed, verifyOwner, verifyWindowOpen } from './browser.js';
 import { DATA, settings, saveSettings, patchSettings, publicSettings, isPublic, publicForced, accessMode, statsFor, clearStats, stats, restoreStats } from './config.js';
 import * as auth from './auth.js';
 import * as jobs from './jobs.js';
@@ -95,11 +95,19 @@ async function libraryStatus() {
     };
 }
 
+// "Anyone can pass a library's bot check" (admin panel): the libraries waiting for one, and nothing else about them.
+async function checksForAll() {
+    if (!settings.visitors.verify) return [];
+    const zlib = zlibStatus(), annas = await annasStatus(), off = new Set(settings.sources.off);
+    return [['annas', "Anna's Archive", annas.needsVerify], ['zlibrary', 'Z-Library', zlib.needsVerify]]
+        .filter(([id, , needs]) => needs && !off.has(id)).map(([id, name]) => ({ id, name, state: 'needsHuman' }));
+}
+
 // Everything the nav badges and banners need, in one small object.
 // Non-admins get what their page needs and nothing about the server's libraries, folders or network.
 async function status(me) {
     if (me && me.role !== 'admin') return {
-        version: VERSION, mode: accessMode(), active: jobs.activeCount(me), attention: 0, needs: [], lowSpace: false,
+        version: VERSION, mode: accessMode(), active: jobs.activeCount(me), attention: 0, needs: await checksForAll(), lowSpace: false,
         vpn: { enabled: settings.vpn.enabled, blocking: vpnBlocks() }, passwordOn: auth.passwordOn(), mirrors: slumSummary(),
     };
     const libs = await libraryStatus();
@@ -440,23 +448,43 @@ async function api(req, res, url, me) {
 // The one verification view can show either site's check.
 const CHECK_SITES = { annas: { url: annasVerifyUrl, state: annasPageState, recheck: annasRecheck }, zlibrary: { url: zlibVerifyUrl, state: zlibPageState, recheck: zlibRecheck } };
 let checkSite = CHECK_SITES.annas;
-async function browserRoutes(req, res, url) {
+// Admins always. Anyone else only with "Anyone can pass a library's bot check" on (the gate in the request
+// handler), only while a library waits for one, and only in the window they opened, which shows nothing but the check.
+const VERIFY_MAX_MS_OTHERS = 3 * 60e3;
+async function browserRoutes(req, res, url, me) {
+    const admin = me.role === 'admin';
+    const who = admin ? 'admin' : me.vid ? 'v:' + me.vid : me.user ? 'u:' + me.user.id : 'ip:' + me.ip;
+    const mine = admin || verifyOwner() === who;
     if (url.pathname === '/browser/verify' && req.method === 'POST') {
+        if (!admin && limited(`v|${me.ip}`, 15, 600e3)) return fail(res, 'That is a lot of tries. Wait a few minutes.', 429);
         let b = {}; try { b = await json(req); } catch (e) { /* default */ }
-        if (b.action === 'reload') return send(res, 200, { ok: await reloadVerification() });
-        if (b.action !== 'stop') checkSite = CHECK_SITES[b.site] || CHECK_SITES.annas;
-        const out = b.action === 'stop' ? (stopVerification(), { ok: true, solved: await checkSite.recheck() }) : await startVerification(await checkSite.url(), { phone: !!b.phone });
+        if (b.action === 'reload') return send(res, 200, { ok: mine && await reloadVerification() });
+        if (b.action === 'stop') {
+            if (!mine) return send(res, 200, { ok: true, solved: false });
+            stopVerification();
+            return send(res, 200, { ok: true, solved: await checkSite.recheck() });
+        }
+        const site = CHECK_SITES[b.site] ? b.site : 'annas';
+        if (!admin) {
+            if (verifyWindowOpen() && !mine) return send(res, 409, { ok: false, reason: 'Someone else is passing this check right now. Try again in a few minutes.' });
+            if (!(await checksForAll()).some(l => l.id === site)) return send(res, 409, { ok: false, reason: 'That library does not need a check right now.' });
+        }
+        // Joining an open window keeps the site it was opened for.
+        if (!verifyWindowOpen()) checkSite = CHECK_SITES[site];
+        const out = await startVerification(await checkSite.url(), { phone: !!b.phone, owner: who, ...(admin ? {} : { maxMs: VERIFY_MAX_MS_OTHERS }) });
         return send(res, out.ok ? 200 : 409, out);
     }
     if (url.pathname === '/browser/frame') {
-        const f = await verificationFrame({ full: url.searchParams.get('full') === '1' });
+        const f = mine && await verificationFrame({ full: url.searchParams.get('full') === '1', clipOnly: !admin });
         if (!f) { res.writeHead(404).end(); return; }
+        const state = checkSite.state(await verificationHtml());
+        if (!f.img) { res.writeHead(204, { 'Cache-Control': 'no-store', 'X-Check-State': state }).end(); return; }
         const a = f.area;
-        res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store', 'X-Check-State': checkSite.state(await verificationHtml()), 'X-Area': `${a.x},${a.y},${a.width},${a.height}` }).end(f.img);
+        res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'no-store', 'X-Check-State': state, 'X-Area': `${a.x},${a.y},${a.width},${a.height}` }).end(f.img);
         return;
     }
     if (url.pathname === '/browser/input' && req.method === 'POST') {
-        let ok = false; try { ok = await verificationInput(await json(req)); } catch (e) { /* bad json */ }
+        let ok = false; try { ok = mine && await verificationInput(await json(req), { limited: !admin }); } catch (e) { /* bad json */ }
         res.writeHead(ok ? 200 : 400).end();
         return;
     }
@@ -602,7 +630,7 @@ const server = http.createServer(async (req, res) => {
         }
         if (isStaticPage(p, req)) { serveStatic(p, res, req); return; }
         if (!p.startsWith('/api/v1/') && me.role === 'none') return fail(res, 'Sign in first', 401);
-        if (me.role !== 'admin' && !p.startsWith('/api/v1/') && !OPEN.some(([re, meth]) => re.test(p) && (!meth || meth === req.method))) return fail(res, 'Only an admin can do that', 403);
+        if (me.role !== 'admin' && !p.startsWith('/api/v1/') && !(p.startsWith('/browser/') && settings.visitors.verify) && !OPEN.some(([re, meth]) => re.test(p) && (!meth || meth === req.method))) return fail(res, 'Only an admin can do that', 403);
 
         // Visitors share the server's libraries and its address's standing with them: 30 searches per 5 minutes each.
         if (me.role === 'visitor' && p.startsWith('/search/') && limited(`s|${me.ip}`, 30, 300e3)) return fail(res, 'That is a lot of searching. Wait a few minutes.', 429);
@@ -619,7 +647,7 @@ const server = http.createServer(async (req, res) => {
         }
         if (p.startsWith('/files/')) return sendShelfFile(req, res, p.slice(7), url, me);
         if (p === '/cover') return sendCover(res, url, me);
-        if (p.startsWith('/browser/')) return browserRoutes(req, res, url);
+        if (p.startsWith('/browser/')) return browserRoutes(req, res, url, me);
         if (p.startsWith('/api/') && !p.startsWith('/api/v1/')) {
             // Changes to accounts, sessions or the mode come through here; open pages catch up at once, even when
             // the change failed halfway (a restore).

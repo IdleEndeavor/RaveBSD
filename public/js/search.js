@@ -6,7 +6,8 @@
 // becomes a progress pill driven by the server's job events.
 import { $, $$, esc, api, icon, prefs, isPhone, size, toast, hideToast, toastId, copy, saveToDevice, sfx, anim, trapTab,
     paletteFor, spineFor, coverPalette, genCover, shortTitle, mix, rgba, hash, chevron, clientId, privPath } from './ui.js';
-import { app, bus, go, setBg, drawNav } from './app.js';
+import { app, bus, go, setBg, drawNav, isAdmin, refreshStatus } from './app.js';
+import { openVerify } from './verify.js';
 import { tidyName } from './rename.js';
 
 // Library names by id, from the server's source registry.
@@ -631,7 +632,10 @@ const NO_NEEDS = '<span class="needs" hidden></span>';
 function needsBanner() {
     const needs = (app.status && app.status.needs || []).filter(l => l.state === 'needsHuman' && (S.mode === 'ebooks' || l.id !== 'annas'));
     if (!needs.length || S.mode !== 'ebooks') return '';
-    return `<a class="banner yellow needs" href="/admin#attention"><span class="grow">${esc(needs[0].name)} needs a check</span><b>Verify</b></a>`;
+    const inner = `<span class="grow">${esc(needs[0].name)} needs a check</span><b>Verify</b>`;
+    // Anyone but an admin gets here only when the admin lets everyone pass checks: the check opens right here.
+    if (!isAdmin()) return `<button type="button" class="banner yellow needs" data-act="verify" data-v="${esc(needs[0].id)}" style="width:100%;border:0;text-align:left;cursor:pointer;font:inherit">${inner}</button>`;
+    return `<a class="banner yellow needs" href="/admin#attention">${inner}</a>`;
 }
 
 function filters(phone) {
@@ -928,6 +932,7 @@ function onClick(e) {
             return;
         }
         case 'adv': return toggleAdv();
+        case 'verify': return openVerify(ok => { toast(ok ? 'Check passed. Thank you!' : 'Not passed yet'); refreshStatus(); }, t.dataset.v, { limited: true });
         case 'chip': {
             const group = t.parentElement, any = t.hasAttribute('data-any');
             if (any) { $$('[data-act="chip"]', group).forEach(c => c.setAttribute('aria-pressed', c === t)); return; }

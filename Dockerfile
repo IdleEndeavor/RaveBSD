@@ -21,7 +21,9 @@ ARG BUILD_ID=
 # HOME=/tmp: with PUID/PGID set to a user the image does not know, HOME would be /, which the browser cannot write to.
 ENV NODE_ENV=production PORT=8080 DATA_DIR=/data BOOKS_DIR=/books AUDIOBOOKS_DIR=/audiobooks BROWSER_IN_CONTAINER=1 BUILD_ID=$BUILD_ID HOME=/tmp
 # /data holds settings and the shelf list, /books and /audiobooks hold the files, /downloads is shared with qBittorrent.
-RUN mkdir /data /books /audiobooks /downloads && chown node:node /data /books /audiobooks /downloads
+# /data/browser-profile is made here so a Docker volume put there (README, Troubleshooting) starts out writable,
+# whatever PUID is set (sticky, like /tmp).
+RUN mkdir -p /data/browser-profile /books /audiobooks /downloads && chown node:node /data /data/browser-profile /books /audiobooks /downloads && chmod 1777 /data/browser-profile
 USER node
 VOLUME ["/data", "/books", "/audiobooks"]
 EXPOSE 8080

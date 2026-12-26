@@ -95,7 +95,7 @@ export async function extractZip(file, dest, maxBytes = Infinity) {
             await fs.promises.mkdir(path.dirname(target), { recursive: true });
             const src = fs.createReadStream(null, { fd: fd.fd, autoClose: false, start, end: start + csize - 1 });
             await new Promise((ok, no) => {
-                const w = fs.createWriteStream(target).on('finish', ok).on('error', no);
+                const w = fs.createWriteStream(target).on('close', ok).on('error', no);
                 const body = method === 8 ? src.pipe(zlib.createInflateRaw()).on('error', no) : src;
                 body.on('data', c => { written += c.length; if (written > maxBytes) { body.destroy(); w.destroy(); no(new Error('The zip unpacks to more than there is room for')); } });
                 body.pipe(w);

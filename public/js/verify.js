@@ -4,7 +4,8 @@ import { $, esc, isPhone, trapTab } from './ui.js';
 
 const post = (path, body) => fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}), credentials: 'same-origin' });
 
-export function openVerify(onDone, site = 'annas') {
+// limited: for anyone but an admin, who only ever sees the check itself (the server enforces it too).
+export function openVerify(onDone, site = 'annas', { limited = false } = {}) {
     const name = site === 'zlibrary' ? 'Z-Library' : "Anna's Archive";
     let running = true, pending = null, full = false;
     // Where the picture sits on the server's page (it is usually zoomed in on the check).
@@ -13,7 +14,7 @@ export function openVerify(onDone, site = 'annas') {
     const ov = document.createElement('div');
     ov.className = 'verify';
     ov.innerHTML = `<div class="verify-box" role="dialog" aria-modal="true" aria-label="${name} check">
-        <div class="verify-h"><b>${name} check</b><span class="btnrow" style="gap:8px"><button type="button" class="btn outline xs" id="v-reload">Reload</button><button type="button" class="btn outline xs" id="v-full" aria-pressed="false">Whole page</button><button type="button" class="btn outline xs" id="v-close">Close</button></span></div>
+        <div class="verify-h"><b>${name} check</b><span class="btnrow" style="gap:8px"><button type="button" class="btn outline xs" id="v-reload">Reload</button>${limited ? '' : '<button type="button" class="btn outline xs" id="v-full" aria-pressed="false">Whole page</button>'}<button type="button" class="btn outline xs" id="v-close">Close</button></span></div>
         <p class="desc" style="margin:0">This is the browser running on your RaveBSD server, zoomed in on the check. Tap the box. If it asks for more, tap the text field in the picture, type the characters below and press Verify in the picture. It closes by itself once you are through, and the pass is remembered.</p>
         <div class="v-stage"><img id="v-frame" alt="The server's browser" tabindex="0"></div>
         <form id="v-type" class="btnrow" style="flex-wrap:nowrap"><input class="input" id="v-text" placeholder="Type the characters here" aria-label="Text to type into the check" autocomplete="off"><button type="submit" class="btn yellow sm">Send</button></form>
@@ -34,6 +35,13 @@ export function openVerify(onDone, site = 'annas') {
             const r = await fetch('/browser/frame?t=' + Date.now() + (full ? '&full=1' : ''), { credentials: 'same-origin' });
             if (!r.ok) throw new Error('closed');
             const state = r.headers.get('X-Check-State');
+            // No picture: the check is not showing (still loading, or passed). Only limited views get this.
+            if (r.status === 204) {
+                if (state === 'solved') { status.textContent = 'Check passed.'; return finish(); }
+                status.textContent = 'Loading…';
+                pending = setTimeout(tick, 700);
+                return;
+            }
             const a = (r.headers.get('X-Area') || '').split(',').map(Number);
             if (a.length === 4 && a[2] > 0) {
                 area = { x: a[0], y: a[1], width: a[2], height: a[3] };
@@ -63,7 +71,7 @@ export function openVerify(onDone, site = 'annas') {
         if (e.key.length === 1) send({ type: 'type', text: e.key }); else send({ type: 'key', key: e.key });
     });
     $('#v-type', ov).addEventListener('submit', e => { e.preventDefault(); const t = $('#v-text', ov); if (t.value) send({ type: 'type', text: t.value }); t.value = ''; });
-    $('#v-full', ov).addEventListener('click', e => { full = !full; e.currentTarget.setAttribute('aria-pressed', full); e.currentTarget.textContent = full ? 'Zoom in' : 'Whole page'; });
+    if (!limited) $('#v-full', ov).addEventListener('click', e => { full = !full; e.currentTarget.setAttribute('aria-pressed', full); e.currentTarget.textContent = full ? 'Zoom in' : 'Whole page'; });
     // Reload the check; if the server's window timed out, open a new one.
     $('#v-reload', ov).addEventListener('click', async () => {
         status.textContent = 'Reloading…';

@@ -1,9 +1,9 @@
 // Optional background browser (Playwright, Chromium). One persistent profile in the data directory
 // so a site's verification, once passed by the user (see Remote verification), is remembered for later
 // searches. Fails soft everywhere: without Playwright/Chromium every function returns null/false.
+import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
-import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 
@@ -60,24 +60,29 @@ export async function ensureBrowser() {
 let sandboxed = null; // null until the first launch
 export const browserSandboxed = () => sandboxed;
 const sandboxRefused = e => /sandbox|namespace|clone|Operation not permitted|setuid/i.test(String(e && e.message));
-// Chromium locks its profile with SingletonLock -> "<hostname>-<pid>". A recreated container has a new hostname,
-// so the lock left by the old one looks like another computer and Chromium refuses to start ("Target page,
-// context or browser has been closed"). Only this process opens the profile, so a lock from another host is stale.
-// A lock from this host is left alone: Chromium itself clears it when that pid is gone.
-export function clearStaleLock(dir = profileDir, host = os.hostname()) {
-    let target;
-    try { target = fs.readlinkSync(path.join(dir, 'SingletonLock')); } catch { return false; }
-    if (target.startsWith(host + '-')) return false;
-    for (const f of ['SingletonLock', 'SingletonCookie', 'SingletonSocket']) fs.rmSync(path.join(dir, f), { force: true });
-    return true;
-}
+// Chromium locks its profile with a SingletonLock symlink. Some folders cannot hold one (a Windows folder shared
+// into Docker), and the profile then moves into the container. Checked before sandboxRefused, whose words
+// also turn up in the browser log quoted by this error.
+const profileRefused = e => /ProcessSingleton|SingletonLock|in use by another/i.test(String(e && e.message));
+const openProfile = (pw, opts) => {
+    // Only one job opens the profile at a time (queue), so a lock found here is left over: from a container that
+    // was stopped mid-search, whose hostname the lock names, and Chromium refuses a profile "in use on another computer".
+    for (const f of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) fs.rmSync(path.join(profileDir, f), { force: true });
+    return pw.chromium.launchPersistentContext(profileDir, opts);
+};
 async function launchBoth(pw, args, sandbox) {
     // The full Chromium build, not Playwright's stripped headless shell, which sites can tell apart from a browser.
     // Playwright turns Chromium's sandbox off unless asked (chromiumSandbox).
     const opts = { headless: true, channel: 'chromium', chromiumSandbox: sandbox, args, ignoreDefaultArgs: ['--enable-automation'] };
     if (!chromeUa) { const b = await pw.chromium.launch(opts); chromeUa = uaFor(b.version()); await b.close(); }
-    if (clearStaleLock()) console.log('Removed a browser profile lock left by an earlier container');
-    return pw.chromium.launchPersistentContext(profileDir, { ...opts, userAgent: chromeUa });
+    try { return await openProfile(pw, { ...opts, userAgent: chromeUa }); }
+    catch (e) {
+        const tmp = path.join(os.tmpdir(), 'ravebsd-browser-profile');
+        if (!profileRefused(e) || profileDir === tmp) throw e;
+        console.warn(`The background browser cannot lock its profile in ${path.dirname(profileDir)} (a folder it may not write to, or a Windows folder shared into Docker?), so it keeps it inside the container. Passed checks are then forgotten when the container is recreated; the README's Troubleshooting section shows how to keep them.`);
+        profileDir = tmp;
+        return openProfile(pw, { ...opts, userAgent: chromeUa });
+    }
 }
 async function headlessContext() {
     if (!ctx) {
@@ -153,14 +158,17 @@ export function browserFetch(origin, path, init, blocked, cookie = '') {
 // themselves from any device. Navigation is limited to the starting host.
 export const VIEWPORT = { width: 1000, height: 860 };
 const VERIFY_MAX_MS = 10 * 60 * 1000;
-let verify = null; // { page, timer }
+let verify = null; // { page, timer, owner }
 export const verifyWindowOpen = () => !!verify;
+// Who opened the window: 'admin', or a visitor's or family user's key (server.js). Only they may use it.
+export const verifyOwner = () => (verify ? verify.owner : '');
 
 // phone: the person is on a phone, so the page is laid out for one. Either way it renders at twice the pixels,
 // so the zoomed-in picture of the check stays sharp.
-export function startVerification(url, { phone = false } = {}) {
+// owner: who may use the window (an admin may always join). maxMs: how long it stays open.
+export function startVerification(url, { phone = false, owner = 'admin', maxMs = VERIFY_MAX_MS } = {}) {
     return queue(async () => {
-        if (verify) return { ok: true };
+        if (verify) return verify.owner === owner || owner === 'admin' ? { ok: true } : { ok: false, reason: 'Someone else is passing this check right now. Try again in a few minutes.' };
         try {
             const c = await headlessContext();
             if (!c) return { ok: false, reason: 'Playwright/Chromium is not installed.' };
@@ -181,7 +189,7 @@ export function startVerification(url, { phone = false } = {}) {
             if (!c.popupGuard) { c.popupGuard = true; c.on('page', p => { if (verify && p !== verify.page) p.close().catch(() => {}); }); }
             await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
             const stop = () => { if (verify && verify.page === page) { clearTimeout(verify.timer); verify = null; } page.close().catch(() => {}); };
-            verify = { page, timer: setTimeout(stop, VERIFY_MAX_MS) };
+            verify = { page, timer: setTimeout(stop, maxMs), owner };
             page.on('close', () => { if (verify && verify.page === page) { clearTimeout(verify.timer); verify = null; } });
             return { ok: true };
         } catch (e) { return { ok: false, reason: 'Could not start the browser: ' + String(e.message).split('\n')[0].slice(0, 120) }; }
@@ -221,20 +229,32 @@ async function checkArea(page) {
 }
 
 // A picture of the check (zoomed to it when it can be found) and where that picture sits on the page,
-// so taps on it can be turned back into page positions.
-export async function verificationFrame({ full = false } = {}) {
+// so taps on it can be turned back into page positions. clipOnly (anyone but an admin): only ever the check
+// itself, never the site around it, which may show the admin's library account. No check showing: no picture.
+export async function verificationFrame({ full = false, clipOnly = false } = {}) {
     if (!verify) return null;
     try {
         const page = verify.page, vp = page.viewportSize();
-        const clip = full ? null : await checkArea(page);
+        const clip = full && !clipOnly ? null : await checkArea(page);
+        if (clipOnly && !clip) return { img: null, area: null };
         const img = await page.screenshot({ type: 'jpeg', quality: 70, ...(clip ? { clip } : {}) });
         return { img, area: clip || { x: 0, y: 0, width: vp.width, height: vp.height } };
     } catch (e) { return null; }
 }
 
-export async function verificationInput(ev) {
+// limited (anyone but an admin): only while the check is showing, clicks only on it, and no keys but the few
+// a check needs, so nothing reaches the rest of the site once the check is passed.
+export async function verificationInput(ev, { limited = false } = {}) {
     if (!verify) return false;
     const { page } = verify, num = v => Math.max(0, Math.min(5000, Number(v) || 0));
+    if (limited) {
+        // Where the check is now, not where the last picture showed it: a page that stopped asking for pictures
+        // must not keep a way into the site once the check has gone.
+        const a = await checkArea(page);
+        if (!a) return false;
+        if ((ev.type === 'click' || ev.type === 'move') && !(num(ev.x) >= a.x && num(ev.x) <= a.x + a.width && num(ev.y) >= a.y && num(ev.y) <= a.y + a.height)) return false;
+        if (ev.type === 'key' && !['Enter', 'Backspace'].includes(ev.key)) return false;
+    }
     try {
         if (ev.type === 'click') { await page.mouse.move(num(ev.x), num(ev.y), { steps: 4 }); await page.mouse.click(num(ev.x), num(ev.y), { delay: 60 }); }
         else if (ev.type === 'move') await page.mouse.move(num(ev.x), num(ev.y));

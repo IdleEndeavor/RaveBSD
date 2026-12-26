@@ -320,7 +320,9 @@ async function runDirect(j) {
             }
         }
         clearTimeout(idle);
-        await new Promise((r, e) => out.end(err => (err ? e(err) : r())));
+        // 'close', not 'finish': the file is moved next, and a file still open cannot be moved properly on a
+        // Windows folder shared into Docker (the move lands late and the shelf saw no file).
+        out.end(); await once(out, 'close');
         if (j.bytes < 200) throw new Error('Stale link: the file was empty');
         j.size = j.bytes;
         if (j.kind === 'audiobook' && (j.format === 'zip' || /\.zip$/i.test(j.originalName || ''))) {
@@ -419,7 +421,9 @@ export async function fileIt(j, files, { copy = false, srcRoot = '' } = {}) {
     const book = { author: j.author, title: j.title, year: j.year, series: j.series, narrator: j.narrator };
     const rename = settings.shelves.rename;
     const dup = settings.shelves.duplicate;
-    let mainPath, placed = [];
+    let mainPath, size = 0;
+    // Sizes are read before moving: right after a move some shared folders (Windows, through Docker) do not show the file yet.
+    const sizeOf = async f => (await fsp.stat(f)).size;
 
     const audio = files.filter(f => AUDIO_EXT.test(f));
     const multi = j.kind === 'audiobook' && audio.length > 1;
@@ -435,14 +439,21 @@ export async function fileIt(j, files, { copy = false, srcRoot = '' } = {}) {
         else rel = j.kind === 'audiobook' ? singleFileAudiobook(templateFor(j.kind), { ...book, ext: j.format }, { tidy: settings.shelves.tidy })
             : applyTemplate(templateFor(j.kind), { ...book, ext: j.format }, { tidy: settings.shelves.tidy });
         let target = inside(dir, rel);
+        size = await sizeOf(pick);
         if (taken(target)) {
-            if (dup === 'skip') return finish(j, null, 'Already on your shelf, so it was skipped', target);
+            // An earlier try that failed after moving its file (some Windows folders shared into Docker) left it
+            // here: the same size, on nobody's shelf and not being filed by another download, so it is shelved as it
+            // is rather than skipped. Read first, then checked and shelved with no wait in between.
+            const left = await fsp.stat(target).catch(() => ({}));
+            const shelved = shelf.items.some(i => !i.removedAt && path.resolve(i.path) === target);
+            if (!shelved && !filing.has(target) && left.size === size) return finish(j, { path: target, size, tracks: 1 });
+            if (dup === 'skip') return finish(j, null, shelved || filing.has(target) ? 'Already on your shelf, so it was skipped' : 'A different file with that name is already in the folder, so it was skipped', target);
             // "Replace it" never replaces a file another download is still writing.
             if (dup === 'both' || filing.has(target)) target = numberedPath(target, taken);
         }
         filing.add(target);
         try { await place(pick, target, copy); } finally { filing.delete(target); }
-        mainPath = target; placed = [target];
+        mainPath = target;
     } else {
         // Many tracks: a folder named from the template, tracks numbered in order, cover alongside.
         audio.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
@@ -463,8 +474,8 @@ export async function fileIt(j, files, { copy = false, srcRoot = '' } = {}) {
                 const ext = audio[i].match(/\.([a-z0-9]+)$/i)[1].toLowerCase();
                 const name = rename ? applyTemplate(tpl, { ...book, track: i + 1, trackCount: audio.length, ext }).split('/').pop() : path.relative(srcRoot, audio[i]);
                 const target = inside(building, name);
+                size += await sizeOf(audio[i]);
                 await place(audio[i], target, copy);
-                placed.push(path.join(folder, path.relative(building, target)));
             }
             const cover = files.find(f => IMAGE_EXT.test(f));
             if (cover) await place(cover, path.join(building, 'cover' + path.extname(cover).toLowerCase().replace('jpeg', 'jpg')), copy).catch(() => {});
@@ -477,8 +488,6 @@ export async function fileIt(j, files, { copy = false, srcRoot = '' } = {}) {
         mainPath = folder;
         j.tracks = audio.length;
     }
-    let size = 0;
-    for (const p of placed) size += (await fsp.stat(p)).size;
     return finish(j, { path: mainPath, size, tracks: j.tracks || 1 });
 }
 
