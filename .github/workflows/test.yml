@@ -1,8 +1,10 @@
-# Runs the tests on every pull request, so a change that breaks them shows up before it is merged.
-# publish.yml runs the same tests again on main before it builds the image.
+# Runs the tests on every pull request and every push to main, so a change that breaks them shows up straight away.
+# publish.yml, started by hand, runs the same tests again before it builds the image.
 name: Test
 
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 

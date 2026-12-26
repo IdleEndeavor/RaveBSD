@@ -1,24 +1,23 @@
-# Runs the tests, then builds and publishes the Docker image to GitHub Container Registry on every push to
-# main (tag "latest") and on version tags like v1.2.0. People who run RaveBSD update with `docker compose pull`.
+# Only ever started by hand: Actions, Publish image, Run workflow, and pick the version tag (v1.2.0) to release. Runs
+# the tests, then builds that version's Docker image and publishes it to GitHub Container Registry, also as "latest".
+# People who run RaveBSD update with `docker compose pull`. Pushing to main or pushing a tag publishes nothing.
 name: Publish image
 
 on:
-  push:
-    branches: [main]
-    tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
 
-# Two quick pushes to main would otherwise build at the same time, and the older one could finish last and
-# leave an outdated image tagged "latest". A newer push cancels the older run; each tag has its own group.
+# One build at a time, so an older one cannot finish last and leave an outdated image tagged "latest".
 concurrency:
-  group: publish-${{ github.ref }}
-  cancel-in-progress: true
+  group: publish
 
 jobs:
   publish:
+    # Started from a branch, it does nothing: only a tagged version is released.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -44,7 +43,7 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest
             type=semver,pattern={{version}}
             type=sha
 
