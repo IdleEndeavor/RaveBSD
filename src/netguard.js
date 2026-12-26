@@ -107,6 +107,12 @@ export function pinnedFetch(url, init = {}, allow = ip => !isPrivateIp(ip)) {
     });
 }
 
+// Cookies and credentials sent to the first site never follow a redirect to another one, as in a browser.
+export function redirectInit(init, from, to) {
+    if (new URL(from).origin === new URL(to).origin || !init.headers) return init;
+    return { ...init, headers: Object.fromEntries([...new Headers(init.headers)].filter(([k]) => k !== 'cookie' && k !== 'authorization')) };
+}
+
 // Follows at most 5 redirects itself, checking each address first.
 export async function fetchPublic(url, init = {}) {
     let current = url;
@@ -114,6 +120,7 @@ export async function fetchPublic(url, init = {}) {
         const res = await pinnedFetch(current, { ...init, redirect: 'manual' });
         if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
             current = new URL(res.headers.get('location'), current).href;
+            init = redirectInit(init, url, current);
             if (res.body) res.body.cancel().catch(() => {});
             continue;
         }
