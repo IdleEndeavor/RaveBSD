@@ -1,12 +1,13 @@
 // The verification view: the RaveBSD server's own browser, shown as pictures, so a person can pass
-// a site's human check (Anna's Archive or Z-Library) from any device (clicks and keys go back to it). RaveBSD never solves it.
+// a site's human check (Anna's Archive, Z-Library or WeLib) from any device (clicks and keys go back to it). RaveBSD never solves it.
 import { $, esc, isPhone, trapTab } from './ui.js';
 
 const post = (path, body) => fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}), credentials: 'same-origin' });
 
+export const CHECK_NAMES = { annas: "Anna's Archive", zlibrary: 'Z-Library', welib: 'WeLib' };
 // limited: for anyone but an admin, who only ever sees the check itself (the server enforces it too).
 export function openVerify(onDone, site = 'annas', { limited = false } = {}) {
-    const name = site === 'zlibrary' ? 'Z-Library' : "Anna's Archive";
+    const name = CHECK_NAMES[site];
     let running = true, pending = null, full = false;
     // Where the picture sits on the server's page (it is usually zoomed in on the check).
     let area = { x: 0, y: 0, width: 1, height: 1 };

@@ -382,3 +382,42 @@ console.log('All sources tests passed.');
     console.log('parseLectulandia: ok');
 }
 
+
+// WeLib: result cards, and telling its captcha page from an answer.
+{
+    const { parseWelib, welibPageState, welibFileUrl, welibWantsLogin } = await import('../src/sources.js');
+    const span = (t, up = '') => `<span class="text-gray-800 font-semibold text-sm${up}">${t}</span>`;
+    const card = (md5, title, author, meta) => `<div class="block px-2 book-card rounded-lg border"><a href="/md5/${md5}"><img src="https://img.example/c?a=1&amp;md5=${md5}"
+        class="w-full" data-title="x" data-author="${author}" /></a><a href="/md5/${md5}"><h2 class="font-semibold">${title}</h2></a>
+        <p class=""><span class="text-gray-800 font-semibold text-sm"><span title="4.2 / 5">★</span> 4.2 ( 1,184 )</span></p><div class="mb-1">${meta}</div></div>`;
+    const [one, two, ...rest] = parseWelib('<html><div class="book-list">'
+        + card('7d765050a3d1c7a281a904e484ba3885', 'Emma &amp; Co', 'Jane Austen', span('epub · PDF', ' uppercase') + span('· English') + span('· 1936') + span('· 0.3 MB'))
+        + card('a'.repeat(32), 'Bare', '', span('· 2.0 MB')) + card('not-an-md5', 'Skipped', '', '') + '</div>');
+    assert.deepEqual(one, { title: 'Emma & Co', author: 'Jane Austen', year: '1936', format: 'epub', filesize: 3e5, language: 'English', source: 'WeLib',
+        downloadUrl: 'https://welib.gl/md5/7d765050a3d1c7a281a904e484ba3885', directUrl: 'https://welib.gl/slow_download/7d765050a3d1c7a281a904e484ba3885/0/0', md5: '7D765050A3D1C7A281A904E484BA3885', coverUrl: 'https://img.example/c?a=1&md5=7d765050a3d1c7a281a904e484ba3885' });
+    assert.deepEqual([two.format, two.year, two.language, two.filesize, rest.length], ['', '', '', 2e6, 0]);
+    assert.equal(welibPageState('<form method="POST" id="captcha-form">'), 'captcha');
+    assert.equal(welibPageState('<title>dune - Search - WeLib</title>'), 'solved');
+    assert.equal(welibPageState('<title>Redirecting...</title>'), 'loading');
+    assert.equal(welibFileUrl('<a href="/x">no</a><p><a href="https://files.example/a~/b.epub?k=1&amp;z=2" class="js-partner-download-link">Download</a>'), 'https://files.example/a~/b.epub?k=1&z=2');
+    assert.equal(welibFileUrl('<p>Please wait 26 seconds</p>'), '', 'no link while the timer runs');
+    assert.equal(welibFileUrl('<a class="js-partner-download-link" href="javascript:x">'), '');
+    assert.ok(welibWantsLogin('<h2>Login required for download</h2>') && !welibWantsLogin('<p>Please wait 26 seconds</p>'));
+    console.log('parseWelib: ok');
+}
+
+// Randombook: its JSON answer, and the MD5 hidden among a book's links.
+{
+    const { parseRandombook, randombookMd5 } = await import('../src/sources.js');
+    const book = { id: '4590450', title: 'Pride &amp; Prejudice', author: ['Austen, Jane '], year: 2010, language: 'eng', fileExtension: 'EPUB', fileSize: 412955 };
+    const rs = parseRandombook(JSON.stringify({ result: { books: [book, { ...book, id: '2', author: [''], year: null, language: 'ger' }, { ...book, id: '../x' }] } }), 'https://libgen.pw');
+    assert.deepEqual(rs[0], { title: 'Pride & Prejudice', author: 'Austen, Jane', year: '2010', format: 'epub', filesize: 412955, language: 'English', source: 'Randombook',
+        downloadUrl: 'https://libgen.pw/book/4590450', directUrl: 'https://libgen.download/api/download?id=4590450', coverUrl: '' });
+    assert.deepEqual([rs.length, rs[1].author, rs[1].year, rs[1].language], [2, '', '', 'German']);
+    assert.deepEqual(parseRandombook('{"result":["collection_type_is_unknown"],"isError":true}', 'x'), []);
+    assert.equal(randombookMd5(['https://a.example?l=x', 'https://annas-archive.gl/md5/' + 'ab'.repeat(16)]), 'AB'.repeat(16));
+    assert.equal(randombookMd5(undefined), '');
+    const { backupLink } = await import('../src/sources.js');
+    assert.equal(await backupLink('https://files.example/a.epub'), '', 'only WeLib and Randombook files have a stand-in');
+    console.log('parseRandombook: ok');
+}

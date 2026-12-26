@@ -630,7 +630,7 @@ function heading(list) {
 // A hidden stand-in, so a banner that turns up while the page is open has a place to land.
 const NO_NEEDS = '<span class="needs" hidden></span>';
 function needsBanner() {
-    const needs = (app.status && app.status.needs || []).filter(l => l.state === 'needsHuman' && (S.mode === 'ebooks' || l.id !== 'annas'));
+    const needs = (app.status && app.status.needs || []).filter(l => l.state === 'needsHuman' && (S.mode === 'ebooks' || !['annas', 'welib'].includes(l.id)));
     if (!needs.length || S.mode !== 'ebooks') return '';
     const inner = `<span class="grow">${esc(needs[0].name)} needs a check</span><b>Verify</b>`;
     // Anyone but an admin gets here only when the admin lets everyone pass checks: the check opens right here.

@@ -68,7 +68,10 @@ const openProfile = (pw, opts) => {
     // Only one job opens the profile at a time (queue), so a lock found here is left over: from a container that
     // was stopped mid-search, whose hostname the lock names, and Chromium refuses a profile "in use on another computer".
     for (const f of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) fs.rmSync(path.join(profileDir, f), { force: true });
-    return pw.chromium.launchPersistentContext(profileDir, opts);
+    // Downloads wait beside the profile, not in /tmp, which is small in the container. What a crash left there goes.
+    const downloadsPath = path.join(profileDir, 'ravebsd-downloads');
+    fs.rmSync(downloadsPath, { recursive: true, force: true });
+    return pw.chromium.launchPersistentContext(profileDir, { ...opts, downloadsPath });
 };
 async function launchBoth(pw, args, sandbox) {
     // The full Chromium build, not Playwright's stripped headless shell, which sites can tell apart from a browser.
@@ -83,6 +86,12 @@ async function launchBoth(pw, args, sandbox) {
         profileDir = tmp;
         return openProfile(pw, { ...opts, userAgent: chromeUa });
     }
+}
+let holding = 0; // downloads under way (browserDownload): closing the browser would end them
+function closeWhenIdle() {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => { if (holding) return closeWhenIdle(); if (ctx && !verify) ctx.close().catch(() => {}); }, IDLE_CLOSE_MS);
+    idleTimer.unref();
 }
 async function headlessContext() {
     if (!ctx) {
@@ -102,8 +111,7 @@ async function headlessContext() {
         if (!ctx) ctx = await launchBoth(pw, args, false);
         ctx.on('close', () => { ctx = null; });
     }
-    clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => { if (ctx && !verify) ctx.close().catch(() => {}); }, IDLE_CLOSE_MS);
+    closeWhenIdle();
     return ctx;
 }
 
@@ -126,6 +134,42 @@ export function browserGet(url, { isReady = () => true, timeoutMs = 20000 } = {}
             return null;
         } catch (e) { return null; } finally { if (page) await page.close().catch(() => {}); }
     });
+}
+
+// Downloads a file by pressing its link on a page, for hosts that only serve the browser itself. isReady(html) says when
+// the page is done (a download timer is waited out); only opening the page takes a turn in the queue, so searches carry
+// on. allow(url) throws when the link may not be followed. Resolves { html } when the page shows no link, else
+// { file, name, size, remove }: call remove() when done with the file. Null when the browser is unavailable.
+export async function browserDownload(url, { isReady, selector, allow, signal, timeoutMs = 120000 }) {
+    const page = await queue(async () => {
+        const c = await headlessContext();
+        const p = c && await c.newPage();
+        if (p) await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+        return p;
+    }).catch(() => null);
+    if (!page) return null;
+    let dl = null, released = false;
+    const release = async () => { if (released) return; released = true; holding--; if (dl) await dl.delete().catch(() => {}); await page.close().catch(() => {}); };
+    const stop = () => { release(); if (dl) dl.cancel().catch(() => {}); };
+    holding++;
+    if (signal) signal.addEventListener('abort', stop, { once: true });
+    try {
+        let html = '';
+        for (const until = Date.now() + timeoutMs; !isReady(html = await htmlOf(page));) {
+            if (Date.now() > until || released) { await release(); return { html }; }
+            await page.waitForTimeout(1000);
+        }
+        const link = await page.$(selector);
+        if (!link) { await release(); return { html }; }
+        await allow(await link.evaluate(a => a.href));
+        const started = page.waitForEvent('download', { timeout: 60000 });
+        started.catch(() => {}); // a failed click is reported below
+        await link.click();
+        dl = await started;
+        const file = await dl.path();
+        return { file, name: dl.suggestedFilename(), size: fs.statSync(file).size, remove: release };
+    } catch (e) { await release(); throw signal && signal.aborted ? signal.reason : e; }
+    finally { if (signal) signal.removeEventListener('abort', stop); }
 }
 
 // fetch() run inside a page on that site, so it carries the browser's cookies, including a bot check the user
@@ -203,12 +247,19 @@ export async function verificationHtml() {
 }
 
 // The part of the page worth looking at: the "I'm not a robot" box, or its challenge (picture, text box, button)
-// once that opens inside the box's frame. DDoS-Guard (Anna's Archive) or DiamWall (Z-Library). Null means the whole page.
-const CHECKS = [['#ddg-captcha iframe', ['#ddg-challenge', '.ddg-captcha']], ['iframe#verification', ['.dw-captcha-root']]];
+// once that opens inside the box's frame. DDoS-Guard (Anna's Archive), DiamWall (Z-Library) or hCaptcha (WeLib), whose
+// challenge is a second frame, waiting out of sight until it is needed. Null means the whole page.
+const CHECKS = [['#ddg-captcha iframe', ['#ddg-challenge', '.ddg-captcha']], ['iframe#verification', ['.dw-captcha-root']],
+    ['iframe[src*="hcaptcha.com"][src*="frame=challenge"]', ['body']], ['iframe[src*="hcaptcha.com"][src*="frame=checkbox"]', ['#anchor', 'body']]];
 async function checkArea(page) {
     try {
         let host = null, sels;
-        for (const [h, inner] of CHECKS) { host = await page.$(h); if (host) { sels = inner; break; } }
+        for (const [h, inner] of CHECKS) {
+            host = await page.$(h);
+            const box = host && await host.isVisible() && await host.boundingBox();
+            if (box && box.y + box.height > 0 && box.height > 1) { sels = inner; break; }
+            host = null;
+        }
         if (!host) return null;
         const outer = await host.boundingBox();
         const frame = await host.contentFrame();

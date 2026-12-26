@@ -4,7 +4,7 @@ Self-hostable feature-rich instance of [RaveBookSearch](https://ravebooksearch.c
 
 Search many free book and audiobook sources at once, from your own machine. RaveBSD merges the results into one ranked list and finds direct download links for you. From 2.0 it also downloads books to your server, names and shelves them for you, and saves copies to any of your devices.
 
-> RaveBookSearch will be sunset soon, RaveBSD will be the only way to access its features moving forward. It was a good run, but the website has gotten too popular for its own good. I didn't want to completely shut it down though, so this was the next best way to keep it alive and improve on the features in ways that were previously restricted.
+> RaveBookSearch has been sunset , RaveBSD will be the only way to access its features moving forward. It was a good run, but the website has gotten too popular for its own good. I didn't want to completely shut it down though, so this was the next best way to keep it alive and improve on the features in ways that were previously restricted.
 
 > **2.0 is a breaking update.** If you run 1.x, read [Upgrading from 1.x](#upgrading-from-1x) before you update. Updating the image alone is not enough.
 
@@ -28,29 +28,6 @@ Click any screenshot to see it full size.
 <tr><td valign="top" align="center" width="25%"><a href="screenshots/phone-shelf.png"><img src="screenshots/thumbs/phone-shelf.jpg" alt="Your shelf"></a><br><sub>Your shelf</sub></td><td valign="top" align="center" width="25%"><a href="screenshots/phone-stats.png"><img src="screenshots/thumbs/phone-stats.jpg" alt="Stats"></a><br><sub>Stats</sub></td><td valign="top" align="center" width="25%"><a href="screenshots/phone-settings.png"><img src="screenshots/thumbs/phone-settings.jpg" alt="Settings"></a><br><sub>Settings</sub></td></tr>
 </table>
 
-## What's new in 2.1
-
-- **Five new libraries.** Standard Ebooks and Wikisource for public-domain books, and Libronera, Ebookelo and Lectulandia for books in Spanish.
-- **Single-file audiobooks get their own folder,** the same one their tracks would go in. Books already on your shelf stay where they are.
-- **Safer saves.** Settings, the shelf list and stats are written in one go and the previous copy is kept beside each file, so a crash or power cut cannot leave them half written. A damaged file comes back from that copy on its own.
-- **Sturdier downloads.** A full or failing disk ends that one download, not the whole server. Two downloads of the same book never write over each other, and torrents carry on after a restart.
-- **Tighter security.** Stricter limits on password guessing, the scripting API readable by other websites only with a key, allowances for visitors on public instances, and a locked-down container (read-only image, fewer privileges).
-- **Visitors can pass a library's bot check** on public instances, if you allow it in the admin panel under Access. They only ever see the check itself.
-- **Fixes from your reports:** the background browser after an update ([#2](https://github.com/IdleEndeavor/RaveBSD/issues/2)), on Windows with WSL ([#6](https://github.com/IdleEndeavor/RaveBSD/issues/6)), downloads missing from the shelf on Windows folders ([#7](https://github.com/IdleEndeavor/RaveBSD/issues/7)), the tab bar covering the advanced search buttons on phones ([#30](https://github.com/IdleEndeavor/RaveBSD/issues/30)), and mirror status from SLUM ([#33](https://github.com/IdleEndeavor/RaveBSD/issues/33)). See [Troubleshooting](#troubleshooting).
-- **Smaller things:** every language the filter knows in advanced search, keyboard focus that stays put on the shelf and in dialogs, and live updates that reconnect on their own.
-
-## What's new in 2.0
-
-- **A new look.** Results sit on a bookshelf (audiobooks as cassettes), or in a list. Works on phones as well as it does on desktops.
-- **Downloads to your server.** Press Download and the server fetches the book, renames it your way (for example `Frank Herbert/Dune (1965).epub`) and files it in your eBooks or audiobooks folder. Audiobooks arrive as a folder of numbered tracks with the cover alongside, or as one file in that same folder when the book is a single M4B.
-- **Your shelf.** Everything on the server in one place, ready to save to whichever device you are on. eBooks can save themselves automatically.
-- **Stats.** What you read most and what it costs in disk space. Counted on your server only.
-- **qBittorrent.** Audiobook magnets go straight to your qBittorrent, and finished torrents are renamed and shelved like everything else.
-- **VPN.** Send searches and downloads through a VPN with [Gluetun](https://github.com/qdm12/gluetun), and pause searches and downloads if the tunnel drops.
-- **Three ways to run it.** Just for you, for friends and family with their own logins, or open to the public. See [Who can use it](#who-can-use-it).
-- **Working mirrors first.** Mirror status from [SLUM](https://open-slum.org) decides which LibGen, Anna's Archive and Z-Library domains are tried first.
-- **Notifications** when a download lands on your shelf or space runs low. Allow them in Settings under This browser (browsers only allow them over HTTPS or on `localhost`); the admin panel picks which ones are sent.
-
 ## Sources
 
 **eBooks**
@@ -59,6 +36,8 @@ Click any screenshot to see it full size.
 | --- | --- |
 | LibGen | Tries another mirror when one is down or overloaded |
 | Anna's Archive | May ask for a one-time human check, which you complete yourself in the admin panel under Libraries |
+| WeLib | Asks for a one-time human check, which you complete yourself in the admin panel under Libraries. Its free downloads can start after a wait of about half a minute, which happens on the server, and it allows only a few before it asks for an account |
+| Randombook | A LibGen front end with its own copies of the files, so it often works when LibGen itself does not |
 | Z-Library | Works without an account. Adding your login makes it faster and gives direct downloads within your daily limit |
 | Internet Archive | Lending-library items are left out |
 | Project Gutenberg | |
@@ -129,7 +108,7 @@ volumes:
 
 **RaveBSD stops at start with "settings.json cannot be read":** the file in your data folder is there but cannot be opened, most often because it belongs to another user after a move (check `PUID` and `PGID` in `.env`). RaveBSD stops rather than start empty and offer first-run setup again. A damaged file is replaced by the copy kept beside it (`settings.json.bak`) on its own, and the damaged one is kept as `settings.json.corrupt-<time>`.
 
-**A library keeps asking for proof that you are a person:** that is the library's bot check, and RaveBSD never solves it for you. Pass it once in the admin panel, under Libraries, and every search on the server uses that pass until the site lets it expire: Z-Library's lasts only minutes, Anna's Archive's much longer. Checks come back more often when the server shares its address with many others (a VPN, Cloudflare WARP). On a public instance, the admin panel can also let visitors pass the check (under Access): they only ever see the check itself.
+**A library keeps asking for proof that you are a person:** that is the library's bot check, and RaveBSD can't/never solves it for you. Pass it once in the admin panel, under Libraries (WeLib's is in the list under Manage libraries), and every search on the server uses that pass until the site lets it expire: Z-Library's lasts only minutes, Anna's Archive's much longer. Checks come back more often when the server shares its address with many others (a VPN, Cloudflare WARP). On a public instance, the admin panel can also let visitors pass the check (under Access): they only ever see the check itself.
 
 ## Update
 

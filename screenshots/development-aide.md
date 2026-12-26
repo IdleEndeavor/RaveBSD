@@ -1,6 +1,6 @@
 # screenshots/ : README pictures
 
-Screenshots of RaveBSD 2.0 used by the root `README.md`. They are not part of the app and are not copied into the Docker image (only `src/` and `public/` are).
+Screenshots of RaveBSD used by the root `README.md`. They are not part of the app and are not copied into the Docker image (only `src/` and `public/` are).
 
 - `desktop-*.png`: 1440px wide desktop views (Discover, Advanced search, Searching, Results for ebooks and audiobooks, Shelf, Stats, the admin panel's Libraries).
 - `phone-*.png`: phone views of the same pages.

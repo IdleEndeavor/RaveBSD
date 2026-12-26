@@ -13,7 +13,7 @@ import crypto from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { DATA, settings, readJson, writeJson, setAside, cannotRead, countDownload, countSaved } from './config.js';
 import { applyTemplate, singleFileAudiobook, audiobookPreview, numberedPath, tidyName, safeSegment } from './rename.js';
-import { getResult, resolveOne, zlibFileLink, freshLibgenLink, currentUA, RESOLVABLE, fileRequest } from './sources.js';
+import { getResult, resolveOne, zlibFileLink, freshLibgenLink, currentUA, RESOLVABLE, fileRequest, backupLink } from './sources.js';
 import * as qbit from './qbit.js';
 import { vpnBlocks } from './vpn.js';
 import { listFiles, extractZip } from './zip.js';
@@ -186,7 +186,7 @@ export function retry(jobId, me) {
     if (vpnBlocks()) throw new Error('The VPN tunnel is down, so downloads are paused');
     // The search result may still hold a fresher link (LibGen keys expire).
     const r = getResult(j.resultId);
-    if (r && j.how === 'direct' && r.directUrl) j.link = r.directUrl;
+    if (r && j.how === 'direct' && r.directUrl) { j.link = r.directUrl; j.source = r.source || j.source; }
     Object.assign(j, { state: 'queued', error: '', progress: 0, bytes: 0, createdAt: Date.now() });
     save(); announceJobs();
     if (j.how === 'qbit') addToQbit(j); else pump();
@@ -248,6 +248,7 @@ const filenameFrom = (res, url) => {
     return path.basename(name.replace(/\\/g, '/'));
 };
 
+const isPage = res => /text\/html/i.test(res.headers.get('content-type') || '');
 async function runDirect(j) {
     j.state = 'downloading'; j.wait = ''; j.progress = 0;
     // Not enumerable, so shelf.json never holds it.
@@ -261,36 +262,54 @@ async function runDirect(j) {
     const incoming = path.join(dir, '.incoming');
     let out = null;
     try {
-        let url = j.link;
-        if (j.md5) url = (await freshLibgenLink(j.md5)) || url;
+        let url = j.link, md5 = j.md5;
+        if (md5) url = (await freshLibgenLink(md5)) || url;
         // Z-Library's account links are made on demand and count against the daily limit.
         if (url.startsWith('/dl/zlib')) { const u = new URL(url, 'http://x'); url = await zlibFileLink(u.searchParams.get('id') || '', u.searchParams.get('hash') || ''); }
         if (!/^https?:\/\//i.test(url)) throw new Error('Not a web link');
         // Some file hosts hand the file over only after their own page was opened (a session cookie and referrer).
-        let hostHeaders; ({ url, headers: hostHeaders } = await fileRequest(url, ctrl.signal));
-        stall();
-        let res; const failed = []; let rounds = 0;
-        for (;;) {
-            res = await fetchPublic(url, { signal: ctrl.signal, headers: { 'User-Agent': currentUA(), Accept: '*/*', ...hostHeaders } });
+        const ask = async link => {
+            clearTimeout(idle); // it may have a timer to wait out, and gives up by itself
+            const { url: at, headers, res: ready } = await fileRequest(link, ctrl.signal);
             stall();
-            if (res.status < 500 || !j.md5) break;
+            url = at; // the file's own address names it, when the site does not
+            if (ready) return ready;
+            const r = await fetchPublic(at, { signal: ctrl.signal, headers: { 'User-Agent': currentUA(), Accept: '*/*', ...headers } });
+            stall();
+            return r;
+        };
+        let res = null, own = null; const failed = []; let rounds = 0;
+        try { res = await ask(url); } catch (e) { own = e; }
+        if (own || !res.ok || isPage(res)) {
+            // The library the person picked comes first; only when it fails is the same file asked of LibGen (backupLink).
+            clearTimeout(idle);
+            const next = ctrl.signal.aborted ? '' : await backupLink(j.link).catch(() => '');
+            if (next) {
+                if (res && res.body) res.body.cancel().catch(() => {});
+                url = next; md5 = (next.match(/md5=([a-f0-9]{32})/i) || [])[1]; j.source = 'Library Genesis';
+                res = await ask(url);
+            } else if (own) throw own;
+        }
+        for (;;) {
+            if (res.status < 500 || !md5) break;
             if (res.body) res.body.cancel().catch(() => {});
             // A LibGen mirror erroring: another mirror's link to the same file usually works.
             failed.push(new URL(url).origin);
-            let next = await freshLibgenLink(j.md5, failed);
+            let next = await freshLibgenLink(md5, failed);
             // When LibGen's database is overloaded every mirror fails at once: wait, then go round again.
             if (!next && rounds < 2) {
                 await new Promise(ok => setTimeout(ok, ++rounds * 8000));
                 if (ctrl.signal.aborted) throw ctrl.signal.reason || new Error('Cancelled');
                 stall(); failed.length = 0;
-                next = await freshLibgenLink(j.md5);
+                next = await freshLibgenLink(md5);
             }
             if (!next) break;
             url = next;
+            res = await ask(url);
         }
-        if (!res.ok && j.md5 && res.status >= 500) throw new Error('LibGen is overloaded right now. Try again in a few minutes.');
+        if (!res.ok && md5 && res.status >= 500) throw new Error('LibGen is overloaded right now. Try again in a few minutes.');
         if (!res.ok) throw new Error(res.status === 404 || res.status === 410 ? 'Stale link' : 'The site answered ' + res.status);
-        if (/text\/html/i.test(res.headers.get('content-type') || '')) throw new Error('Stale link: the site sent a page instead of the file');
+        if (isPage(res)) throw new Error('Stale link: the site sent a page instead of the file');
         j.total = Number(res.headers.get('content-length')) || j.total || 0;
         const original = filenameFrom(res, res.url || url);
         j.originalName = original;

@@ -11,7 +11,7 @@ const EVERY_MS = 30 * 60e3;
 // Lower is better. Domains SLUM does not know sit between protected and down.
 export const RANK = { up: 0, degraded: 1, protected: 2, unknown: 2.5, down: 3 };
 // Which of SLUM's domains each RaveBSD source can use for searching (Anna's also lists download servers).
-const USABLE = { annas: h => /^annas-archive\./.test(h), libgen: h => /^libgen\./.test(h), zlibrary: () => true };
+const USABLE = { annas: h => /^annas-archive\./.test(h), libgen: h => /^libgen\./.test(h), zlibrary: () => true, randombook: () => true };
 
 export const slum = { at: 0, error: '', sites: {} };
 

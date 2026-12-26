@@ -7,7 +7,7 @@
 //   /api/stats, /api/backup, /api/restore, /api/keys, /api/password, /api/creds, /api/qbit/*, /api/vpn/*
 //   /events                     server-sent events: jobs, shelf changes, notices
 //   /search/*, /resolve, /torrent, /dl/*, /api/v1/search   search (sources.js)
-//   /browser/*                  the Verify view for Anna's Archive
+//   /browser/*                  the Verify view (Anna's Archive, Z-Library, WeLib)
 // With a password on, everything except /health, the session routes and the page files needs a session
 // cookie; /api/v1/search takes an X-API-Key instead.
 // Environment: PORT (8080), DATA_DIR (./data), BOOKS_DIR, AUDIOBOOKS_DIR, API_KEY, USER_AGENT_MODE, ZLIB_*, MOBILISM_*.
@@ -19,7 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { pipeline } from 'node:stream';
-import core, { setUserAgentMode, setCreds, annasStatus, annasVerifyUrl, annasPageState, annasRecheck, zlibStatus, zlibVerifyUrl, zlibPageState, zlibRecheck, mobilismStatus,
+import core, { setUserAgentMode, setCreds, annasStatus, annasVerifyUrl, annasPageState, annasRecheck, zlibStatus, zlibVerifyUrl, zlibPageState, zlibRecheck, welibStatus, welibVerifyUrl, welibPageState, welibRecheck, mobilismStatus,
     setResultDecorator, setSourcesOff, setSearchGate, sourceHealth, getResult, currentUA, SOURCES } from './sources.js';
 import { setProfileDir, ensureBrowser, browserAvailable, restartBrowser, startVerification, verificationFrame, verificationHtml, verificationInput, stopVerification, reloadVerification, browserSandboxed, verifyOwner, verifyWindowOpen } from './browser.js';
 import { DATA, settings, saveSettings, patchSettings, publicSettings, isPublic, publicForced, accessMode, statsFor, clearStats, stats, restoreStats } from './config.js';
@@ -83,6 +83,7 @@ async function libraryStatus() {
         const h = sourceHealth[l.id];
         if (state === 'ok' && h) state = h.status === 'ok' ? 'ok' : h.status === 'timeout' ? 'slow' : h.status === 'unavailable' ? 'needsHuman' : 'error';
         if (l.id === 'annas' && state !== 'off' && annas.needsVerify) state = 'needsHuman';
+        if (l.id === 'welib' && state !== 'off' && welibStatus().needsVerify) state = 'needsHuman';
         if (l.id === 'zlibrary' && state !== 'off') state = zlib.needsVerify ? 'needsHuman' : zlib.error && zlibLogin ? 'error' : zlibLogin ? state : 'guest';
         if (l.id === 'mobilism') state = !mobLogin ? 'off' : mob.error ? 'error' : off.has('mobilism') ? 'off' : state;
         return { ...l, state, ms: h ? h.ms : null };
@@ -99,7 +100,7 @@ async function libraryStatus() {
 async function checksForAll() {
     if (!settings.visitors.verify) return [];
     const zlib = zlibStatus(), annas = await annasStatus(), off = new Set(settings.sources.off);
-    return [['annas', "Anna's Archive", annas.needsVerify], ['zlibrary', 'Z-Library', zlib.needsVerify]]
+    return [['annas', "Anna's Archive", annas.needsVerify], ['zlibrary', 'Z-Library', zlib.needsVerify], ['welib', 'WeLib', welibStatus().needsVerify]]
         .filter(([id, , needs]) => needs && !off.has(id)).map(([id, name]) => ({ id, name, state: 'needsHuman' }));
 }
 
@@ -446,7 +447,8 @@ async function api(req, res, url, me) {
 }
 
 // The one verification view can show either site's check.
-const CHECK_SITES = { annas: { url: annasVerifyUrl, state: annasPageState, recheck: annasRecheck }, zlibrary: { url: zlibVerifyUrl, state: zlibPageState, recheck: zlibRecheck } };
+const CHECK_SITES = { annas: { url: annasVerifyUrl, state: annasPageState, recheck: annasRecheck }, zlibrary: { url: zlibVerifyUrl, state: zlibPageState, recheck: zlibRecheck },
+    welib: { url: welibVerifyUrl, state: welibPageState, recheck: welibRecheck } };
 let checkSite = CHECK_SITES.annas;
 // Admins always. Anyone else only with "Anyone can pass a library's bot check" on (the gate in the request
 // handler), only while a library waits for one, and only in the window they opened, which shows nothing but the check.
@@ -462,7 +464,10 @@ async function browserRoutes(req, res, url, me) {
         if (b.action === 'stop') {
             if (!mine) return send(res, 200, { ok: true, solved: false });
             stopVerification();
-            return send(res, 200, { ok: true, solved: await checkSite.recheck() });
+            const solved = await checkSite.recheck();
+            // Its last search failed on the check, which no longer counts.
+            if (solved) delete sourceHealth[Object.keys(CHECK_SITES).find(id => CHECK_SITES[id] === checkSite)];
+            return send(res, 200, { ok: true, solved });
         }
         const site = CHECK_SITES[b.site] ? b.site : 'annas';
         if (!admin) {

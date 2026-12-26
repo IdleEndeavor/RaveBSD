@@ -26,8 +26,10 @@
 //      labels all read it. Add a test for any parsing you wrote.
 // Search results never leave this server as links to fetch: downloads go by result id (src/jobs.js).
 
-import { browserGet, browserFetch, browserAvailable, verifyWindowOpen } from './browser.js';
+import { browserGet, browserDownload, browserFetch, browserAvailable, verifyWindowOpen } from './browser.js';
 import { slumOrder } from './slum.js';
+import { assertPublicUrl } from './netguard.js';
+import fs from 'node:fs';
 
 const CORS = {
     'Access-Control-Allow-Origin':  '*',
@@ -159,7 +161,7 @@ const err = (m,s)=> new Response(JSON.stringify({ error: m, results: [] }), { st
 // Browser User-Agent by default, because many sources refuse unknown ones. USER_AGENT_MODE=rave (or the
 // setting on the Backend page) switches every request to an honest RaveBSD identifier.
 export const BROWSER_UA = 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0';
-export const RAVE_UA = 'RaveBSD/2.0 (+https://github.com/IdleEndeavor/RaveBSD)';
+export const RAVE_UA = 'RaveBSD/2.1 (+https://github.com/IdleEndeavor/RaveBSD)';
 let uaMode = 'browser';
 export const setUserAgentMode = m => { uaMode = m === 'rave' ? 'rave' : 'browser'; };
 export const currentUA = () => (uaMode === 'rave' ? RAVE_UA : BROWSER_UA);
@@ -774,6 +776,143 @@ function parseAnnasHtml(html, mirror) {
     return results.slice(0, 20);
 }
 
+// ── WeLib ───────────────────────────────────────────────────────────────────
+// Its search asks for an hCaptcha first (/verify_captcha), which RaveBSD never solves: a person passes it once in
+// the Verify view and the background browser remembers. Same manners as Anna's: 10 minutes off when refused.
+const WELIB = 'https://welib.gl';
+const WELIB_FILE = /^https:\/\/welib\.gl\/slow_download\/([a-f0-9]{32})\/0\/0$/;
+let welibBlockedUntil = 0, welibNeedsVerify = false;
+export const welibStatus = () => ({ needsVerify: welibNeedsVerify });
+export const welibVerifyUrl = () => WELIB + '/search?q=dune';
+// The title says so even when a search finds nothing.
+export const welibPageState = html => html.includes('id="captcha-form"') ? 'captcha' : /- Search - WeLib\s*<\/title>/.test(html) ? 'solved' : 'loading';
+const welibBrowse = url => browserGet(url, { timeoutMs: 15000, isReady: t => welibPageState(t) !== 'loading' });
+export async function welibRecheck() {
+    const html = await welibBrowse(welibVerifyUrl());
+    const solved = !!html && welibPageState(html) === 'solved';
+    welibNeedsVerify = !solved;
+    if (solved) welibBlockedUntil = 0;
+    return solved;
+}
+
+async function searchWelib(query) {
+    const unavailable = () => Object.assign([], { unavailable: true });
+    if (Date.now() < welibBlockedUntil) return unavailable();
+    const url = `${WELIB}/search?q=${encodeURIComponent(query)}`;
+    let html = '';
+    try { html = await (await get(url, 8000)).text(); } catch (e) { return []; } // an outage, not the check
+    if (welibPageState(html) === 'captcha') {
+        if (verifyWindowOpen()) return unavailable();
+        html = await welibBrowse(url);
+        if (!html || welibPageState(html) !== 'solved') {
+            welibNeedsVerify = !!html;
+            welibBlockedUntil = Date.now() + ANNAS_BLOCK_MS;
+            return unavailable();
+        }
+    }
+    welibNeedsVerify = false;
+    return parseWelib(html);
+}
+
+// The free download page shows a timer (about half a minute), then the link. The timer is waited out like anyone else.
+export const welibFileUrl = html => {
+    const a = (String(html).match(/<a\s[^>]*\bjs-partner-download-link\b[^>]*>/) || [''])[0];
+    const href = strip((a.match(/\shref="([^"]+)"/) || [])[1]);
+    return isHttpUrl(href) ? href : '';
+};
+// Guests get a few downloads, then its download page asks for an account.
+export const welibWantsLogin = html => /Login required for download/i.test(html);
+// The file host only serves browsers, so the server's own one, where a person passed the check, presses the link. Its
+// file comes back as a Response, like any other download.
+async function welibFile(page, signal) {
+    if (verifyWindowOpen()) throw new Error("The server's browser is showing a check right now. Try again once that is closed.");
+    const got = await browserDownload(page, { signal, selector: 'a.js-partner-download-link', allow: assertPublicUrl, isReady: t => !!welibFileUrl(t) || welibPageState(t) === 'captcha' || welibWantsLogin(t) });
+    if (!got) throw new Error('WeLib downloads need the background browser, which is not available');
+    if (got.file) {
+        const body = fs.createReadStream(got.file).on('close', got.remove);
+        return new Response(ReadableStream.from(body), { headers: { 'Content-Type': 'application/octet-stream', 'Content-Length': String(got.size),
+            'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(got.name)}` } });
+    }
+    if (welibPageState(got.html) === 'captcha') { welibNeedsVerify = true; throw new Error('WeLib wants proof you are a person. Pass its check, then try again.'); }
+    if (welibWantsLogin(got.html)) throw new Error('WeLib allows only a few downloads without an account, and they are used up for now. Try again tomorrow, or pick another library.');
+    throw new Error('WeLib did not hand over the file. Try again in a while.');
+}
+
+// One "book-card" per book: cover (data-author), title in the <h2>, then spans "epub · PDF", "· English", "· 1936",
+// "· 0.3 MB", any of which can be missing.
+export function parseWelib(html) {
+    const results = [];
+    for (const card of String(html).split(/<div class="[^"]*\bbook-card\b[^"]*">/).slice(1)) {
+        const md5 = (card.match(/href="\/md5\/([a-f0-9]{32})"/i) || [])[1];
+        const title = strip((card.match(/<h2[^>]*>([\s\S]*?)<\/h2>/) || [])[1]);
+        if (!md5 || !title) continue;
+        const cover = strip((card.match(/<img\s[^>]*src="([^"]+)"/) || [])[1]);
+        const meta = [...card.matchAll(/<span class="[^"]*font-semibold text-sm(?: uppercase)?">([^<]*)<\/span>/g)]
+            .flatMap(m => strip(m[1]).split('·')).map(x => x.trim()).filter(Boolean);
+        const size = meta.map(x => x.match(/^([\d.]+)\s*([KMG]B)$/i)).find(Boolean);
+        const format = (meta.find(x => FORMAT_SCORE[x.toLowerCase()]) || '').toLowerCase();
+        results.push({
+            title,
+            author: strip((card.match(/data-author="([^"]*)"/) || [])[1]),
+            year: meta.find(x => /^(1[4-9]|20)\d{2}$/.test(x)) || '',
+            format,
+            filesize: size ? parseFilesizeBytes(size[1], size[2]) : 0,
+            language: meta.find(x => /^\p{L}[\p{L} ()-]{2,}$/u.test(x) && !FORMAT_SCORE[x.toLowerCase()]) || '',
+            source: 'WeLib',
+            downloadUrl: `${WELIB}/md5/${md5}`,
+            directUrl: `${WELIB}/slow_download/${md5.toLowerCase()}/0/0`, // the free download page: fileRequest() turns it into the file
+            md5: md5.toUpperCase(),
+            coverUrl: isHttpUrl(cover) ? cover : '',
+        });
+    }
+    return results.slice(0, 25);
+}
+
+// ── Randombook ──────────────────────────────────────────────────────────────
+// A LibGen front end with a JSON API and its own copies of the files, no login or check. It gives no MD5 in a search,
+// only among the links of one book (the Anna's Archive one).
+const RANDOMBOOK_FILE = /^https:\/\/libgen\.download\/api\/download\?id=(\d+)$/;
+const RANDOMBOOK_MIRRORS = ['https://randombook.org', 'https://libgen.pw', 'https://libgen.xyz'];
+async function searchRandombook(query) {
+    // collection is required but does not change the answer.
+    const params = new URLSearchParams({ query, collection: 'libgen', from: '0' });
+    const found = await fetchFirstValid(await orderedMirrors('randombook', RANDOMBOOK_MIRRORS),
+        m => `${m}/api/search/by-params?${params}`, text => text.startsWith('{"result"'), { ms: 12000 });
+    return found.mirror ? parseRandombook(found.text, found.mirror) : [];
+}
+const langNames = new Intl.DisplayNames(['en'], { type: 'language', fallback: 'none' });
+export function parseRandombook(text, mirror) {
+    let books; try { books = JSON.parse(text).result.books; } catch (e) { return []; }
+    if (!Array.isArray(books)) return [];
+    const language = code => { try { return langNames.of(code) || code; } catch (e) { return ''; } };
+    return books.filter(b => b && /^\d+$/.test(b.id) && strip(b.title)).slice(0, 50).map(b => ({
+        title: strip(b.title),
+        author: [].concat(b.author || []).map(a => strip(a).replace(/[\s,]+$/, '')).filter(Boolean).join(', '),
+        year: b.year ? String(b.year) : '',
+        format: String(b.fileExtension || '').toLowerCase(),
+        filesize: Number(b.fileSize) || 0,
+        language: language(b.language || ''),
+        source: 'Randombook',
+        downloadUrl: `${mirror}/book/${b.id}`,
+        directUrl: `https://libgen.download/api/download?id=${b.id}`,
+        coverUrl: '',
+    }));
+}
+export const randombookMd5 = links => ([].concat(links || []).join(' ').match(/\/md5\/([a-f0-9]{32})\b/i) || ['', ''])[1].toUpperCase();
+
+// A WeLib or Randombook file its own site would not hand over, from LibGen instead ('' when it has none, or for
+// any other link). Only asked after the site itself failed.
+export async function backupLink(link) {
+    let md5 = (String(link).match(WELIB_FILE) || [])[1];
+    const id = (String(link).match(RANDOMBOOK_FILE) || [])[1];
+    if (id) {
+        const found = await fetchFirstValid(await orderedMirrors('randombook', RANDOMBOOK_MIRRORS),
+            m => `${m}/api/download/links-by-id?id=${id}`, text => text.startsWith('{"result"'));
+        try { md5 = randombookMd5(JSON.parse(found.text).result.links); } catch (e) { return ''; }
+    }
+    return freshLibgenLink(md5);
+}
+
 // ── Internet Archive ────────────────────────────────────────────────────────
 
 async function searchArchive(query, mode) {
@@ -1151,6 +1290,7 @@ async function resolveLectulandia(r) {
 // and hands the file to clients that say who they are. Other links are fetched as they are.
 export async function fileRequest(url, signal) {
     if (/^https:\/\/ws-export\.wmcloud\.org\//.test(String(url))) return { url, headers: { 'User-Agent': RAVE_UA } };
+    if (WELIB_FILE.test(String(url))) return { url, headers: {}, res: await welibFile(url, signal) };
     const m = String(url).match(/^https?:\/\/(?:www\.)?antupload\.com\/file\/([A-Za-z0-9]+)\/?$/);
     if (!m) return { url, headers: {} };
     const page = `https://www.antupload.com/file/${m[1]}/`;
@@ -1925,6 +2065,10 @@ export const SOURCES = [
             await resolveLibgenLinks([t], 1);
             if (t.directUrl) { r.directUrl = t.directUrl; r.directFrom = 'LibGen'; }
         } },
+    { id: 'welib', name: 'WeLib', source: 'WeLib', kinds: ['ebooks'], info: 'eBooks · asks for a one-time human check', colour: '#5EEAB4',
+        search: q => searchWelib(q) },
+    { id: 'randombook', name: 'Randombook', source: 'Randombook', kinds: ['ebooks'], info: 'eBooks · direct files', colour: '#FFC070',
+        search: q => searchRandombook(q) },
     { id: 'archive', name: 'Internet Archive', source: 'Internet Archive', kinds: ['ebooks', 'audiobooks'], info: 'eBooks and audiobooks · lending items left out', colour: '#8FD0FF',
         search: (q, mode) => searchArchive(q, mode),
         resolve: (rs, mode, n) => resolveArchiveLinks(rs, mode, n),

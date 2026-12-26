@@ -3,7 +3,7 @@
 import { $, $$, esc, api, icon, prefs, toast, sfx, copy, confirmBox, chevron, sw, segBtns, ago, size, plural, isPhone, anim, priv, patchHtml } from './ui.js';
 import { app, bus, refreshSettings, refreshStatus, drawNav, isAdmin, login } from './app.js';
 import { applyTemplate, TOKENS } from './rename.js';
-import { openVerify } from './verify.js';
+import { openVerify, CHECK_NAMES } from './verify.js';
 
 const SECTIONS = [
     ['libraries', 'Libraries', '#FBF8FF'], ['access', 'Access', '#FFB4A2'], ['searching', 'Searching', '#FF9FE8'], ['saving', 'Saving to your devices', '#FFC070'],
@@ -156,7 +156,7 @@ function libraries() {
                 const info = l.info || '', colour = l.colour || '#FBF8FF';
                 const [stText, stCol] = STATE_TEXT[l.state] || STATE_TEXT.ok;
                 return `<div class="lib" style="border-top-color:${colour}"><div class="lh"><b>${esc(l.name)}</b>${sw(!off.has(l.id), l.name, `data-src="${l.id}"`)}</div>
-                    <span class="desc" style="font-size:14px">${esc(info)}</span><span class="lst" style="color:${stCol}">${stText}${l.ms != null && l.state !== 'off' ? ' · ' + (l.ms < 1000 ? l.ms + ' ms' : (l.ms / 1000).toFixed(1) + ' s') : ''}</span></div>`;
+                    <span class="desc" style="font-size:14px">${esc(info)}</span><span class="lst" style="color:${stCol}">${stText}${l.ms != null && l.state !== 'off' ? ' · ' + (l.ms < 1000 ? l.ms + ' ms' : (l.ms / 1000).toFixed(1) + ' s') : ''}</span>${l.id === 'welib' && l.state === 'needsHuman' ? `<button type="button" class="btn outline xs" data-act="verify" data-site="welib" style="align-self:flex-start"${a.browser === false ? ' disabled' : ''}>Pass the check</button>` : ''}</div>`;
             }).join('')}</div></section>
         <section aria-label="Link-only sites" class="sset" id="links" style="gap:16px">
             <div class="items-h"><h3 class="h-sub" style="font-size:26px">Just links <span class="count">${links}</span></h3><span class="desc" style="font-size:14px">Sites we can only point you to. Your browser visits them, RaveBSD never does.</span></div>
@@ -552,7 +552,7 @@ async function click(e) {
             try { await api('/api/sessions/end', { method: 'POST' }); toast('Everyone else is signed out'); } catch (err) { toast(err.message); }
             return;
         }
-        case 'verify': { const z = t.dataset.site === 'zlibrary'; return openVerify(ok => { toast(ok ? `Check passed. ${z ? 'Z-Library' : "Anna's Archive"} answers again.` : 'Not passed yet'); reloadLibs(); }, z ? 'zlibrary' : 'annas'); }
+        case 'verify': { const site = t.dataset.site || 'annas'; return openVerify(ok => { toast(ok ? `Check passed. ${CHECK_NAMES[site]} answers again.` : 'Not passed yet'); reloadLibs(); }, site); }
         case 'forget-zlib': case 'forget-mobilism': {
             const src = t.dataset.act.slice(7);
             await api('/api/creds', { body: { [src === 'zlib' ? 'zlib' : 'mobilism']: null } }); toast('Login removed'); return reloadLibs();
