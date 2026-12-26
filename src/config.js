@@ -85,7 +85,9 @@ export const DEFAULTS = {
     },
     vpn: { enabled: false, stopOnDrop: true, tellOnDrop: true, controlUrl: 'http://localhost:8000', apiKey: '' },
     system: { badges: true },
-    sources: { off: [], slum: true },
+    // WeLib asks automated tools to stay off its search (robots.txt), so whoever runs the server switches it on.
+    // optIn lists the libraries a saved file already had the say on (load).
+    sources: { off: ['welib'], slum: true, optIn: ['welib'] },
     justLinks: { ebooks: toLinks(DEFAULT_LINKS.ebooks), audiobooks: toLinks(DEFAULT_LINKS.audiobooks) },
 };
 // Allowed values for the keys that are a choice.
@@ -127,6 +129,13 @@ export function cannotRead(file, e) {
     process.exit(1);
 }
 
+// Saved library choices (settings file or backup). One from before an opt-in library existed never chose it, so that
+// library starts switched off there too.
+export function optInSources(saved) {
+    const s = { ...clone(DEFAULTS.sources), ...saved }, chosen = (saved && saved.optIn) || [], optIn = [...DEFAULTS.sources.optIn];
+    return { ...s, off: [...new Set([].concat(s.off || [], optIn.filter(id => !chosen.includes(id))))], optIn };
+}
+
 function load() {
     let saved;
     // Starting with the defaults would offer the first-run setup, and with it the admin account, to anyone.
@@ -138,6 +147,7 @@ function load() {
         if (DEFAULTS[k] && typeof DEFAULTS[k] === 'object' && !Array.isArray(DEFAULTS[k])) Object.assign(settings[k], saved[k]);
         else settings[k] = saved[k];
     }
+    settings.sources = optInSources(saved.sources);
     if (saved.secrets) Object.assign(settings.secrets, saved.secrets);
     if (saved.credentials) settings.credentials = saved.credentials;
     // Earlier v2 files: one password (secrets.hash) becomes the admin account; access.public becomes public mode.

@@ -22,7 +22,7 @@ import { pipeline } from 'node:stream';
 import core, { setUserAgentMode, setCreds, annasStatus, annasVerifyUrl, annasPageState, annasRecheck, zlibStatus, zlibVerifyUrl, zlibPageState, zlibRecheck, welibStatus, welibVerifyUrl, welibPageState, welibRecheck, mobilismStatus,
     setResultDecorator, setSourcesOff, setSearchGate, sourceHealth, getResult, currentUA, SOURCES } from './sources.js';
 import { setProfileDir, ensureBrowser, browserAvailable, restartBrowser, startVerification, verificationFrame, verificationHtml, verificationInput, stopVerification, reloadVerification, browserSandboxed, verifyOwner, verifyWindowOpen } from './browser.js';
-import { DATA, settings, saveSettings, patchSettings, publicSettings, isPublic, publicForced, accessMode, statsFor, clearStats, stats, restoreStats } from './config.js';
+import { DATA, settings, saveSettings, patchSettings, optInSources, publicSettings, isPublic, publicForced, accessMode, statsFor, clearStats, stats, restoreStats } from './config.js';
 import * as auth from './auth.js';
 import * as jobs from './jobs.js';
 import * as qbit from './qbit.js';
@@ -411,7 +411,7 @@ async function api(req, res, url, me) {
         // The shelf list is checked against the folders as they were before this restore, so a backup cannot
         // point the shelf (and so downloads and deletes) at a folder of its own choosing.
         jobs.shelfRestore(b.shelf);
-        patchSettings(rest);
+        patchSettings({ ...rest, sources: optInSources(rest.sources) });
         if (credentials) settings.credentials = credentials;
         if (secrets) Object.assign(settings.secrets, secrets);
         // The access mode is not a plain setting (patchSettings skips it). Public and family need an admin.

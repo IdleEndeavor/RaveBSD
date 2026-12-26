@@ -65,4 +65,17 @@ if (process.getuid && process.getuid() !== 0) {
     console.log('unreadable shelf stops the server: ok');
 }
 
+// WeLib is opt-in: off on a new install and after an update, and a later choice to switch it on is kept.
+{
+    const dir = folder('optin'), file = path.join(dir, 'settings.json');
+    const off = code => { const r = run(dir, `const c = await import('${src}config.js'); ${code || ''}; console.log(JSON.stringify(c.settings.sources.off));`); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout.trim().split('\n').pop()); };
+    assert.deepEqual(off(), ['welib'], 'off on a new install');
+    fs.writeFileSync(file, JSON.stringify({ setupDone: true, sources: { off: ['annas'], slum: true } }));
+    assert.deepEqual(off(), ['annas', 'welib'], 'off after an update, other choices kept');
+    assert.deepEqual(off(`c.patchSettings({ sources: { off: ['annas'] } })`), ['annas']);
+    assert.deepEqual(off(), ['annas'], 'switched on, it stays on');
+    assert.deepEqual(off(`c.patchSettings({ sources: c.optInSources({ off: [] }) })`), ['welib'], 'off after restoring an older backup');
+    console.log('opt-in libraries: ok');
+}
+
 fs.rmSync(root, { recursive: true, force: true });
