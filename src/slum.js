@@ -4,6 +4,7 @@
 // site with a status per domain (up, degraded, protected = behind a bot check, down). RaveBSD only reads that
 // page; nothing about searches is sent. Checked every 30 minutes; the built-in lists are the fallback.
 import { settings } from './config.js';
+import { BROWSER_UA, RAVE_UA } from './sources.js';
 
 const SLUM_URL = 'https://open-slum.org/';
 const EVERY_MS = 30 * 60e3;
@@ -18,7 +19,10 @@ export const slum = { at: 0, error: '', sites: {} };
 export function parseSlum(html) {
     const sites = {};
     for (const card of String(html).split('<div class="site-card">').slice(1)) {
-        const name = (card.match(/class="site-card-title">\s*([^<]+?)\s*</) || [])[1];
+        // Keyed by the card's own page (annas.html, libgen.html), not its heading, which SLUM rewords
+        // ("Anna's Archive", "Library Genesis").
+        const title = (card.match(/<a\s([^>]*class="site-card-title"[^>]*)>/) || [])[1] || '';
+        const name = (title.match(/href="(?:[^"]*\/)?([\w-]+)\.html"/) || [])[1];
         if (!name) continue;
         // Each domain: an <a> with class "domain-link" (attributes in any order), then its status badge.
         const re = /<a\s([^>]*class="domain-link"[^>]*)>[\s\S]*?status-badge compact (\w+)/g;
@@ -38,10 +42,13 @@ export function parseSlum(html) {
 export async function refreshSlum() {
     if (!settings.sources.slum) return slum;
     try {
-        const res = await fetch(SLUM_URL, { headers: { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0' }, signal: AbortSignal.timeout(15000) });
+        const ask = ua => fetch(SLUM_URL, { headers: { 'User-Agent': ua }, signal: AbortSignal.timeout(15000) });
+        let res = await ask(BROWSER_UA);
+        // Its host turns some servers away for a browser name on a request no browser made, so ask again as RaveBSD.
+        if (res.status === 403) res = await ask(RAVE_UA);
         if (!res.ok) throw new Error('SLUM answered ' + res.status);
         const sites = parseSlum(await res.text());
-        if (!Object.keys(sites).length) throw new Error('SLUM page changed, could not read it');
+        if (!Object.keys(USABLE).some(k => sites[k])) throw new Error('SLUM page changed, could not read it');
         slum.sites = sites; slum.error = '';
     } catch (e) { slum.error = e.cause && e.cause.code ? 'Could not reach open-slum.org' : e.message; }
     slum.at = Date.now();
