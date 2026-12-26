@@ -14,6 +14,6 @@
     "node": ">=24"
   },
   "optionalDependencies": {
-    "playwright": "^1.62.1"
+    "playwright": "^1.66.0"
   }
 }
