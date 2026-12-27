@@ -5,13 +5,12 @@
 // there, with the same type. SECRET keys are write-only, the page never gets them back.
 import fs from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_TEMPLATES, primaryAuthor } from './rename.js';
+import { DEFAULT_TEMPLATES, TOKENS, primaryAuthor } from './rename.js';
 
 export const DATA = process.env.DATA_DIR || path.join(process.cwd(), 'data');
 const SETTINGS_FILE = path.join(DATA, 'settings.json');
 const STATS_FILE = path.join(DATA, 'stats.json');
 
-const enc = encodeURIComponent;
 // The "Still hungry? Try these too" sites. {q} is replaced by the search words.
 export const DEFAULT_LINKS = {
     ebooks: [
@@ -58,8 +57,8 @@ export const DEFAULT_LINKS = {
 const toLinks = list => list.map(([name, url]) => ({ name, url }));
 
 // Docker sets these to /books and /audiobooks. Outside Docker the shelves live next to the data.
-const BOOKS_DIR = process.env.BOOKS_DIR || path.join(DATA, 'books');
-const AUDIO_DIR = process.env.AUDIOBOOKS_DIR || path.join(DATA, 'audiobooks');
+const BOOKS_DIR = path.resolve(process.env.BOOKS_DIR || path.join(DATA, 'books'));
+const AUDIO_DIR = path.resolve(process.env.AUDIOBOOKS_DIR || path.join(DATA, 'audiobooks'));
 
 export const DEFAULTS = {
     setupDone: false,
@@ -85,15 +84,16 @@ export const DEFAULTS = {
     },
     vpn: { enabled: false, stopOnDrop: true, tellOnDrop: true, controlUrl: 'http://localhost:8000', apiKey: '' },
     system: { badges: true },
-    // WeLib asks automated tools to stay off its search (robots.txt), so whoever runs the server switches it on.
-    // optIn lists the libraries a saved file already had the say on (load).
-    sources: { off: ['welib'], slum: true, optIn: ['welib'] },
+    // clicks: download from a source's page by pressing its buttons (agent.js). enabled: ask the local model when the rules
+    // cannot tell which (ai.js), model: which one. guest: look Mobilism up without an account.
+    ai: { clicks: true, enabled: false, model: 'auto', guest: false },
+    sources: { off: [], slum: true },
     justLinks: { ebooks: toLinks(DEFAULT_LINKS.ebooks), audiobooks: toLinks(DEFAULT_LINKS.audiobooks) },
 };
 // Allowed values for the keys that are a choice.
 const CHOICES = {
     'searching.view': ['shelf', 'list'], 'searching.links': ['any', 'direct'], 'searching.length': ['any', 'unabridged', 'abridged'],
-    'shelves.duplicate': ['skip', 'both', 'replace'], 'qbit.onFinish': ['copy', 'move'], userAgentMode: ['browser', 'rave'],
+    'shelves.duplicate': ['skip', 'both', 'replace'], 'qbit.onFinish': ['copy', 'move'], userAgentMode: ['browser', 'rave'], 'ai.model': ['auto', 'low', 'high'],
 };
 const SECRET = { 'qbit.password': 1, 'vpn.apiKey': 1 };
 
@@ -129,13 +129,6 @@ export function cannotRead(file, e) {
     process.exit(1);
 }
 
-// Saved library choices (settings file or backup). One from before an opt-in library existed never chose it, so that
-// library starts switched off there too.
-export function optInSources(saved) {
-    const s = { ...clone(DEFAULTS.sources), ...saved }, chosen = (saved && saved.optIn) || [], optIn = [...DEFAULTS.sources.optIn];
-    return { ...s, off: [...new Set([].concat(s.off || [], optIn.filter(id => !chosen.includes(id))))], optIn };
-}
-
 function load() {
     let saved;
     // Starting with the defaults would offer the first-run setup, and with it the admin account, to anyone.
@@ -147,7 +140,6 @@ function load() {
         if (DEFAULTS[k] && typeof DEFAULTS[k] === 'object' && !Array.isArray(DEFAULTS[k])) Object.assign(settings[k], saved[k]);
         else settings[k] = saved[k];
     }
-    settings.sources = optInSources(saved.sources);
     if (saved.secrets) Object.assign(settings.secrets, saved.secrets);
     if (saved.credentials) settings.credentials = saved.credentials;
     // Earlier v2 files: one password (secrets.hash) becomes the admin account; access.public becomes public mode.
@@ -189,8 +181,24 @@ export const saveSettings = () => writeJson(SETTINGS_FILE, settings);
 
 // PUBLIC_INSTANCE=1 fixes the mode to public, whatever is saved.
 export const publicForced = () => process.env.PUBLIC_INSTANCE === '1';
-export const accessMode = () => (publicForced() ? 'public' : ['private', 'public', 'family'].includes(settings.access.mode) ? settings.access.mode : 'private');
+export const MODES = ['private', 'public', 'family'];
+export const accessMode = () => (publicForced() ? 'public' : MODES.includes(settings.access.mode) ? settings.access.mode : 'private');
 export const isPublic = () => accessMode() === 'public';
+
+// What is wrong with a change someone typed, in words for them, or ''. These would be saved but could never work.
+export function badSetting(patch) {
+    const { shelves = {}, qbit = {}, vpn = {} } = patch || {};
+    const text = v => (typeof v === 'string' ? v.trim() : null);
+    for (const [v, name] of [[text((shelves || {}).ebookDir), 'eBooks'], [text((shelves || {}).audioDir), 'audiobooks']])
+        if (v !== null && (!path.isAbsolute(v) || path.resolve(v) === path.parse(path.resolve(v)).root)) return `The ${name} folder needs its full path, like /books`;
+    for (const t of [text((shelves || {}).ebookTemplate), text((shelves || {}).audioTemplate)]) {
+        const odd = [...(t || '').matchAll(/\{([^{}]*)\}/g)].find(m => !TOKENS.includes(m[1]));
+        if (odd) return `${odd[0]} is not something RaveBSD can fill in. Use ${TOKENS.map(x => `{${x}}`).join(', ')}.`;
+    }
+    for (const [v, name] of [[text((qbit || {}).url), 'qBittorrent address'], [text((vpn || {}).controlUrl), 'control server address']])
+        if (v && !(/^https?:\/\//i.test(v) && URL.canParse(v))) return `The ${name} has to start with http:// or https://`;
+    return '';
+}
 
 // Applies {section: {key: value}} from the page. Unknown keys, wrong types and bad choices are ignored.
 // Returns the list of "section.key" names that changed.
@@ -201,6 +209,7 @@ export function patchSettings(patch) {
         if (typeof v !== typeof def || (Array.isArray(def) !== Array.isArray(v))) return;
         if (CHOICES[name] && !CHOICES[name].includes(v)) return;
         if (typeof v === 'string') { v = v.trim().slice(0, 2000); if (SECRET[name] && !v) return; }
+        if (!v && name.startsWith('shelves.') && typeof v === 'string') v = def; // blank: the usual folder or names
         if (typeof v === 'number' && !Number.isFinite(v)) return;
         if (name === 'qbit.directSlots') v = Math.min(6, Math.max(1, Math.round(v)));
         if (name === 'storage.lowSpaceGB') v = Math.min(100000, Math.max(0, Math.round(v)));
@@ -249,11 +258,13 @@ try {
     if (s && s.days) stats = s; // v1 stats (search counts) are not carried over: v2 counts downloads
 } catch (e) { if (e.damaged) setAside(STATS_FILE); else cannotRead(STATS_FILE, e); } // damaged counts start again
 const saveStats = () => writeJson(STATS_FILE, stats);
+// The server's own day (TZ), as "This year" is its own year.
+const dayOf = t => new Date(t).toLocaleDateString('sv');
+const today = () => (stats.days[dayOf(Date.now())] ||= { ebook: 0, audio: 0, saved: 0, bytes: { ebook: 0, audio: 0 }, fmt: {}, authors: {} });
 
 export function countDownload({ kind, format, bytes, author }) {
     if (!settings.statsEnabled) return;
-    const day = new Date().toISOString().slice(0, 10);
-    const d = stats.days[day] || (stats.days[day] = { ebook: 0, audio: 0, saved: 0, bytes: { ebook: 0, audio: 0 }, fmt: {}, authors: {} });
+    const d = today();
     const k = kind === 'audiobook' ? 'audio' : 'ebook';
     d[k]++;
     d.bytes[k] += Math.max(0, Number(bytes) || 0);
@@ -265,17 +276,21 @@ export function countDownload({ kind, format, bytes, author }) {
 }
 export function countSaved() {
     if (!settings.statsEnabled) return;
-    const day = new Date().toISOString().slice(0, 10);
-    const d = stats.days[day] || (stats.days[day] = { ebook: 0, audio: 0, saved: 0, bytes: { ebook: 0, audio: 0 }, fmt: {}, authors: {} });
+    const d = today();
     d.saved++; saveStats();
 }
 export function clearStats() { stats = { days: {} }; saveStats(); }
-export function restoreStats(s) { if (s && s.days && typeof s.days === 'object') { stats = { days: s.days }; saveStats(); } }
+export function restoreStats(s) {
+    if (!s || !s.days || typeof s.days !== 'object') return;
+    // Only whole days: half of one would fail every later look at the Stats page.
+    stats = { days: Object.fromEntries(Object.entries(s.days).filter(([, d]) => d && d.bytes && d.fmt && d.authors)) };
+    saveStats();
+}
 
 // Totals for a period: 'all', 'year' or '30d'.
 export function statsFor(period) {
     const since = period === 'year' ? new Date().getFullYear() + '-01-01'
-        : period === '30d' ? new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10) : '';
+        : period === '30d' ? dayOf(Date.now() - 30 * 864e5) : '';
     const t = { ebook: 0, audio: 0, saved: 0, bytes: { ebook: 0, audio: 0 }, fmt: {}, authors: {} };
     for (const [day, d] of Object.entries(stats.days)) {
         if (day < since) continue;
@@ -287,7 +302,7 @@ export function statsFor(period) {
     t.topAuthors = Object.entries(t.authors).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([name, n]) => ({ name, n }));
     delete t.authors;
     // Bytes per day over the last 30 days, for the "at this pace" note on the storage card.
-    const monthAgo = new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10);
+    const monthAgo = dayOf(Date.now() - 30 * 864e5);
     t.last30Bytes = Object.entries(stats.days).filter(([day]) => day >= monthAgo).reduce((s, [, d]) => s + d.bytes.ebook + d.bytes.audio, 0);
     return t;
 }

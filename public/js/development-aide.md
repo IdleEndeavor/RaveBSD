@@ -19,7 +19,7 @@ Plain ES modules loaded straight by the browser. The page modules (`search.js`, 
 ## Live events
 
 `app.js` opens `/events` (server-sent events) once, and opens it again after the server ends it (a restart behind a proxy, a session that changed), waiting 1 s and doubling up to a minute. Each message is re-dispatched on `bus` by its `type`:
-`hello` and `jobs` (download list), `done`, `failed`, `shelf` (something changed), `vpn`, `status`, `lowSpace`. Pages listen with `bus.addEventListener(type, ...)` and remove their listeners in `unmount()`.
+`hello` and `jobs` (download list; `hello` also carries `page`, a mark of the page's own files: when it changes, the server was updated and the page loads itself anew, at once or, with something half-typed or a check open, on the next step to another page), `done`, `failed`, `shelf` (something changed), `vpn`, `status`, `lowSpace`. Pages listen with `bus.addEventListener(type, ...)` and remove their listeners in `unmount()`.
 
 ## Patterns
 

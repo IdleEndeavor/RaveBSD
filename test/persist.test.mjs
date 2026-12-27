@@ -52,6 +52,33 @@ const folder = name => { const d = path.join(root, name); fs.mkdirSync(d, { recu
     console.log('damaged shelf is kept aside: ok');
 }
 
+// A restart: a direct download under way failed and leaves no half file, one still waiting its turn keeps it.
+{
+    const dir = folder('restart'), half = path.join(dir, 'books/.incoming');
+    fs.mkdirSync(half, { recursive: true });
+    for (const f of ['aaaa0001.part', 'bbbb0001.part']) fs.writeFileSync(path.join(half, f), 'x');
+    const job = (id, state) => ({ id, state, how: 'direct', kind: 'ebook', title: id, author: 'A', link: 'https://files.example/a.epub', owners: [] });
+    fs.writeFileSync(path.join(dir, 'shelf.json'), JSON.stringify({ items: [], jobs: [job('aaaa0001', 'downloading'), job('cccc0001', 'queued')] }));
+    const r = run(dir, `const j = await import('${src}jobs.js'); await new Promise(o => setTimeout(o, 300)); console.log(JSON.stringify(j.listJobs({ role: 'admin' }).map(x => x.state))); process.exit(0);`);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout.trim().split('\n').pop()), ['failed', 'queued']);
+    assert.deepEqual(fs.readdirSync(half), ['bbbb0001.part'], 'only what is known to be this one\'s goes');
+    console.log('restart in the middle: ok');
+}
+
+// A visitor who joined the owner's download cannot have it run again where they could not have started it.
+{
+    const dir = folder('joined'), job = (id, how, link) => ({ id, state: 'failed', how, link, kind: 'ebook', title: id, author: 'A', owner: { type: 'admin' }, owners: ['v1'] });
+    fs.writeFileSync(path.join(dir, 'shelf.json'), JSON.stringify({ items: [], jobs: [job('aaaa0002', 'agent', 'https://files.example/a'), job('bbbb0002', 'direct', '/dl/zlib?id=1&hash=a')] }));
+    const r = run(dir, `const j = await import('${src}jobs.js'), { settings } = await import('${src}config.js'); settings.visitors.downloads = true; settings.qbit.directSlots = 0;
+        const go = (id, me) => { try { j.retry(id, me); return 'runs'; } catch (e) { return e.message; } };
+        console.log(JSON.stringify(['aaaa0002', 'bbbb0002'].flatMap(id => [go(id, { role: 'visitor', vid: 'v1' }), go(id, { role: 'admin' })]))); process.exit(0);`);
+    assert.equal(r.status, 0, r.stderr);
+    const said = JSON.parse(r.stdout.trim().split('\n').pop());
+    for (const n of [0, 2]) { assert.match(said[n], /Only the owner/); assert.equal(said[n + 1], 'runs'); }
+    console.log('visitors cannot run the owner\'s downloads again: ok');
+}
+
 // A shelf that cannot be read (wrong owner after a volume change) is not damaged: it is left alone, not emptied.
 if (process.getuid && process.getuid() !== 0) {
     const dir = folder('perm');
@@ -65,17 +92,23 @@ if (process.getuid && process.getuid() !== 0) {
     console.log('unreadable shelf stops the server: ok');
 }
 
-// WeLib is opt-in: off on a new install and after an update, and a later choice to switch it on is kept.
+// Search results outlive a restart, once, and not for longer than a day.
 {
-    const dir = folder('optin'), file = path.join(dir, 'settings.json');
-    const off = code => { const r = run(dir, `const c = await import('${src}config.js'); ${code || ''}; console.log(JSON.stringify(c.settings.sources.off));`); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout.trim().split('\n').pop()); };
-    assert.deepEqual(off(), ['welib'], 'off on a new install');
-    fs.writeFileSync(file, JSON.stringify({ setupDone: true, sources: { off: ['annas'], slum: true } }));
-    assert.deepEqual(off(), ['annas', 'welib'], 'off after an update, other choices kept');
-    assert.deepEqual(off(`c.patchSettings({ sources: { off: ['annas'] } })`), ['annas']);
-    assert.deepEqual(off(), ['annas'], 'switched on, it stays on');
-    assert.deepEqual(off(`c.patchSettings({ sources: c.optInSources({ off: [] }) })`), ['welib'], 'off after restoring an older backup');
-    console.log('opt-in libraries: ok');
+    const dir = folder('results'), file = path.join(dir, 'results.json'), s = JSON.stringify(file);
+    let r = run(dir, `const s = await import('${src}sources.js'); s.registerResult({ id: 'a1', title: 'Dawn', directUrl: 'https://books.example/1.epub' }, 'ebooks'); s.putAwayResults(${s});`);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'only the server reads what people looked for');
+    const back = () => { const r = run(dir, `const s = await import('${src}sources.js'); s.takeBackResults(${s}); const x = s.getResult('a1'); console.log(JSON.stringify(x ? [x.title, x.directUrl, x._mode] : 0));`); assert.equal(r.status, 0, r.stderr); return JSON.parse(r.stdout.trim().split('\n').pop()); };
+    assert.deepEqual(back(), ['Dawn', 'https://books.example/1.epub', 'ebooks']);
+    assert.ok(!fs.existsSync(file), 'not kept once taken back');
+    assert.equal(back(), 0);
+    for (const [text, old] of [['[{"id":"a1"}]', 2], ['{"broken', 0]]) {
+        fs.writeFileSync(file, text);
+        const t = Date.now() / 1000 - old * 86400; fs.utimesSync(file, t, t);
+        assert.equal(back(), 0);
+        assert.ok(!fs.existsSync(file));
+    }
+    console.log('results outlive a restart: ok');
 }
 
 fs.rmSync(root, { recursive: true, force: true });

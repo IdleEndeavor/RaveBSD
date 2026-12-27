@@ -19,7 +19,7 @@ function v4Private(ip) {
     return false;
 }
 // An IPv6 address as its eight 16-bit groups, whatever way it was written ("::", a trailing dotted IPv4, a zone).
-function v6Groups(ip) {
+export function v6Groups(ip) {
     let s = ip.toLowerCase().replace(/%.*$/, '');
     const dotted = s.match(/(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
     if (dotted) { const [a, b, c, d] = dotted.slice(1).map(Number); s = s.slice(0, -dotted[0].length) + ((a << 8) | b).toString(16) + ':' + ((c << 8) | d).toString(16); }
@@ -133,7 +133,8 @@ export async function fetchPublic(url, init = {}) {
 
 // Reads a body, giving up as soon as it passes max bytes, so an answer that never ends cannot fill memory.
 export async function readCapped(res, max) {
-    if (+res.headers.get('content-length') > max) { if (res.body) res.body.cancel().catch(() => {}); throw new Error('Too big'); }
+    // (The answer to a HEAD names the file's size and brings nothing.)
+    if (res.body && +res.headers.get('content-length') > max) { res.body.cancel().catch(() => {}); throw new Error('Too big'); }
     const parts = [];
     let n = 0;
     for await (const chunk of res.body || []) {

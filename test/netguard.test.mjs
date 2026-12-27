@@ -112,6 +112,7 @@ console.log('netguard: ok');
     assert.equal((await readCapped(new Response('x'.repeat(100)), 100)).length, 100);
     await assert.rejects(readCapped(new Response('x'.repeat(101)), 100), /Too big/);
     await assert.rejects(readCapped(new Response('x', { headers: { 'Content-Length': '999' } }), 100), /Too big/, 'a declared size over the limit is refused unread');
+    assert.equal((await readCapped(new Response(null, { headers: { 'Content-Length': '999' } }), 100)).length, 0, 'the answer to a HEAD names a size and brings nothing');
     let pulled = 0;
     const endless = new ReadableStream({ pull(c) { pulled++; c.enqueue(new Uint8Array(1000)); } });
     await assert.rejects(readCapped(new Response(endless), 5000), /Too big/);

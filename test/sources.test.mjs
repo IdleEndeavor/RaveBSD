@@ -3,7 +3,9 @@
 // Each block tests one helper. When you add parsing or ranking code, add a block here.
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import worker, { parseFilesizeBytes, royallibUnitChar, get, withDeadline, withEdgeCache, rankMirrors, fetchFirstValid, scoreResult, tokenCoverage, currentUA, setUserAgentMode, BROWSER_UA, RAVE_UA, parseOpts, relevance, relevanceBand, interleaveGroups, isbnOf, libgenSearchParams, getResult, strip, titleRetryMs } from '../src/sources.js';
+import os from 'node:os';
+import path from 'node:path';
+import worker, { mergeAndRank, parseFilesizeBytes, royallibUnitChar, get, withDeadline, keepAnswer, keptAnswers, rankMirrors, fetchFirstValid, scoreResult, tokenCoverage, currentUA, setUserAgentMode, BROWSER_UA, RAVE_UA, parseOpts, relevance, relevanceBand, interleaveGroups, isbnOf, libgenSearchParams, getResult, strip, waitFor } from '../src/sources.js';
 
 import fs from 'node:fs';
 import { LANGS, langOf } from '../src/sources.js';
@@ -67,11 +69,29 @@ console.log('sources.js module shape: ok');
 }
 
 
-// withEdgeCache: no Cache API (plain Node) falls through to produce()
+// A page without an end is not read to it, and a search needs a letter or a digit.
 {
-    const r = await withEdgeCache('https://x/y', { waitUntil() {} }, 60, async () => [new Response('hi'), true]);
-    assert.equal(await r.text(), 'hi');
-    console.log('withEdgeCache fallthrough: ok');
+    const real = globalThis.fetch, mb = new Uint8Array(1e6).fill(32); let sent = 0;
+    globalThis.fetch = async () => new Response(new ReadableStream({ pull(c) { sent++; c.enqueue(mb); } }));
+    await assert.rejects((await get('https://books.example/')).text(), /Too big/); assert.ok(sent < 40, sent + ' MB');
+    globalThis.fetch = async () => new Response('{"a":"é"}');
+    assert.deepEqual([await (await get('https://books.example/')).json(), new Uint8Array(await (await get('https://books.example/')).arrayBuffer()).length], [{ a: 'é' }, 10]);
+    globalThis.fetch = real;
+    assert.equal((await worker.fetch(new Request('http://x/search/all?q=%3F%3F%00'), {}, {})).status, 400);
+}
+
+// Search answers leave the memory when their time is up, though nobody asks for them again, and the oldest go when there is too much.
+{
+    keepAnswer('a', 'old', 0.03); keepAnswer('a', 'x', 60); keepAnswer('b', 'x', 0.03);
+    await new Promise(r => setTimeout(r, 80));
+    assert.deepEqual([...keptAnswers.keys()], ['a'], 'the time of the one before does not count');
+    for (const k of ['c', 'd', 'e']) keepAnswer(k, 'x'.repeat(25e6), 60);
+    assert.deepEqual([...keptAnswers.keys()], ['d', 'e']);
+    for (let i = 0; i < 600; i++) keepAnswer('n' + i, '{}', 0.03);
+    assert.equal(keptAnswers.size, 500);
+    await new Promise(r => setTimeout(r, 80));
+    assert.equal(keptAnswers.size, 0);
+    console.log('kept answers: ok');
 }
 
 // rankMirrors
@@ -141,10 +161,13 @@ console.log('sources.js module shape: ok');
 // Advanced search options: year or range, formats and sources are lowercased lists, junk is ignored.
 {
     const o = parseOpts(new URL('http://x/?year=1990-2000&formats=EPUB, pdf&sources=libgen,,Annas'));
-    assert.deepEqual(o, { formats: ['epub', 'pdf'], sources: ['libgen', 'annas'], yearFrom: 1990, yearTo: 2000, lang: '', title: '' });
+    assert.deepEqual(o, { ai: false, formats: ['epub', 'pdf'], sources: ['libgen', 'annas'], yearFrom: 1990, yearTo: 2000, lang: '', title: '', guest: 0 });
+    assert.equal(parseOpts(new URL('http://x/?guest=124')).guest, 124);
+    assert.equal(parseOpts(new URL('http://x/?guest=999')).guest, 0, 'only a forum it knows');
     assert.equal(parseOpts(new URL('http://x/?year=2019')).yearTo, 2019);
     assert.equal(parseOpts(new URL('http://x/?year=abc')).yearFrom, 0);
-    assert.deepEqual(parseOpts(new URL('http://x/')), { formats: [], sources: [], yearFrom: 0, yearTo: 0, lang: '', title: '' });
+    { const o = parseOpts(new URL('http://x/?year=2000-1990')); assert.deepEqual([o.yearFrom, o.yearTo], [1990, 2000], 'typed the wrong way round'); }
+    assert.deepEqual(parseOpts(new URL('http://x/')), { ai: false, formats: [], sources: [], yearFrom: 0, yearTo: 0, lang: '', title: '', guest: 0 });
     console.log('parseOpts: ok');
 }
 
@@ -169,6 +192,16 @@ console.log('sources.js module shape: ok');
     // Round-robin by source only inside a group: the second group never comes before the first.
     const list = [{ source: 'A', g: 3 }, { source: 'A', g: 3 }, { source: 'B', g: 3 }, { source: 'C', g: 1 }];
     assert.deepEqual(interleaveGroups(list, r => r.g).map(r => r.source), ['A', 'B', 'A', 'C']);
+    // The book in English first, then its other formats and its sequels; books about it and strangers' last.
+    const b = (title, author, language, x = {}) => ({ title, author, language, format: 'epub', source: 'Library Genesis', directUrl: 'https://x.example/' + title, ...x });
+    const order = opts => mergeAndRank([b('An Oz Companion', 'Cy Other', 'English'), b('Oz: The Far Country', 'Bo Example', 'English'), b('Oz', 'Ann Example', 'Italian'), b('Oz', 'Ann Example', 'en', { format: 'mobi' }), b('Ozone Oz', 'Di Other', 'English'),
+        b('Return to Oz', 'Example, Ann', 'English'), b('Queen of Oz', 'Ann Example', 'English'), b('Oz', 'Ann Example', 'eng')], 'oz', 'ebooks', opts).map(r => r.title + ' ' + r.language + (r.format === 'mobi' ? ' mobi' : ''));
+    assert.equal(order(parseOpts(new URL('http://x/?lang=italian')))[0], 'Oz Italian', 'advanced search names another language');
+    const marks = q => mergeAndRank([b('Oz', 'Example, Ann', 'eng'), b('Oz', 'Ann Example', 'eng', { format: 'pdf' }), b('Oz', 'Ann Example', 'es', { format: 'mobi' })], 'oz', 'ebooks', parseOpts(new URL('http://x/' + q))).map(r => r.format + ' ' + r.tidied).sort();
+    assert.deepEqual([marks('?ai=1'), marks('')], [['epub true', 'mobi true', 'pdf false'], ['epub undefined', 'mobi undefined', 'pdf undefined']], 'tidied is marked, only with the AI on');
+    const o = order(parseOpts(new URL('http://x/')));
+    assert.deepEqual([o.slice(0, 2), o.at(-1)], [['Oz English', 'Oz English mobi'], 'An Oz Companion English']);
+    assert.ok(o.indexOf('Return to Oz English') < o.indexOf('Ozone Oz English') && o.indexOf('Queen of Oz English') < o.indexOf('Oz: The Far Country English'), o.join('; '));
     console.log('relevance: ok');
 }
 console.log('All sources tests passed.');
@@ -199,32 +232,27 @@ console.log('All sources tests passed.');
 
 // LibGen: an ISBN is looked up in the ISBN column, anything else in title and author.
 {
-    const isbn = libgenSearchParams('978-0-547-92822-7', 'ebooks');
+    const isbn = libgenSearchParams('978-0-547-92822-7');
     assert.equal(isbn.get('req'), '9780547928227');
     assert.deepEqual(isbn.getAll('columns[]'), ['i']);
-    const text = libgenSearchParams('the hobbit', 'ebooks');
+    const text = libgenSearchParams('the hobbit');
     assert.equal(text.get('req'), 'the hobbit');
     assert.deepEqual(text.getAll('columns[]'), ['t', 'a']);
-    assert.deepEqual(libgenSearchParams('x', 'audiobooks').getAll('topics[]'), ['a', 'm']);
+    assert.equal(libgenSearchParams('0-8044-2957-X').get('req'), '9780804429573'); // found by its ISBN-13 only
     console.log('libgenSearchParams: ok');
 }
 
 // A cached search answer outlives the result store, which keeps only the newest results: every answer, cached
 // or not, puts its results back, so a download from it never says "expired".
 {
-    const store = new Map();
-    globalThis.caches = { default: { async match(req) { const b = store.get(req.url); return b && new Response(b); }, async put() {} } };
-    const ctx = { waitUntil() {}, passThroughOnException() {} };
     for (const [q, extra] of [['cached plain', ''], ['cached stream', '&stream=1']]) {
         const id = 'gone' + extra.length;
-        store.set('https://edge-cache.internal/search/all?mode=ebooks&q=' + encodeURIComponent(q),
-            JSON.stringify({ source: 'all', results: [{ id, title: 'T', source: 'Test', directUrl: 'https://files.example/t.epub' }], meta: {} }));
+        keepAnswer('mode=ebooks&q=' + encodeURIComponent(q), JSON.stringify({ source: 'all', results: [{ id, title: 'T', source: 'Test', directUrl: 'https://files.example/t.epub' }], meta: {} }), 60);
         assert.equal(getResult(id), undefined);
-        const res = await worker.fetch(new Request('http://x/search/all?q=' + encodeURIComponent(q) + extra), {}, ctx);
+        const res = await worker.fetch(new Request('http://x/search/all?q=' + encodeURIComponent(q) + extra));
         assert.equal((await res.json()).results[0].id, id);
         assert.equal(getResult(id)?.directUrl, 'https://files.example/t.epub', 'a cached result can be downloaded' + extra);
     }
-    delete globalThis.caches;
     console.log('cached results stay downloadable: ok');
 }
 
@@ -241,9 +269,18 @@ console.log('All sources tests passed.');
     }
     assert.deepEqual([...RESOLVABLE].sort(), ['AudiobookBay', 'AudiobooksBee', "Anna's Archive", 'Ebookelo', 'Internet Archive', 'Lectulandia', 'Library Genesis', 'RoyalLib'].sort());
     // Asking for an unknown source, or one in a search it does not answer, never reaches a library.
-    const res = await worker.fetch(new Request('http://x/search/nosuchlibrary?q=dune'), {}, { waitUntil() {} });
+    const res = await worker.fetch(new Request('http://x/search/nosuchlibrary?q=dune'));
     assert.equal(res.status, 404);
-    const annas = await (await worker.fetch(new Request('http://x/search/annas?q=dune&mode=audiobooks'), {}, { waitUntil() {} })).json();
+    // One that is down says so, and is not taken for one with nothing. For audiobooks it does not hold, nobody is asked.
+    const real = globalThis.fetch, find = id => SOURCES.find(s => s.id === id).search; let asked = 0;
+    globalThis.fetch = async () => { asked++; throw new Error('refused'); };
+    try {
+        for (const [id, mode] of [['gutenberg', 'ebooks'], ['openstax', 'ebooks'], ['lectulandia', 'ebooks'], ['archive', 'audiobooks'], ['librivox', 'audiobooks']]) assert.ok((await find(id)('dune', mode)).failed, id);
+        await assert.rejects(find('thoth')('dune', 'ebooks'));
+        asked = 0;
+        for (const [id, mode] of [['gutenberg', 'audiobooks'], ['openstax', 'audiobooks'], ['librivox', 'ebooks']]) { const v = await find(id)('dune', mode); assert.deepEqual([v.length, v.failed, asked], [0, undefined, 0], id); }
+    } finally { globalThis.fetch = real; }
+    const annas = await (await worker.fetch(new Request('http://x/search/annas?q=dune&mode=audiobooks'))).json();
     assert.deepEqual(annas.results, [], 'Anna\'s answers ebook searches only');
     console.log('source registry: ok');
 }
@@ -338,13 +375,33 @@ console.log('All sources tests passed.');
     console.log('strip entities: ok');
 }
 
-// The retry by title gets what is left of the search's time (with a short floor), not a fresh deadline.
+// How long a library gets: learned from its answers here. Unknown ones get 10 s, or 3 s when they have only failed so far.
 {
-    const now = Date.now();
-    assert.equal(titleRetryMs(now - 1000, now), 29000);
-    assert.equal(titleRetryMs(now - 29000, now), 5000);
-    assert.equal(titleRetryMs(now - 60000, now), 5000);
-    console.log('title retry deadline: ok');
+    const took = (ms, n = 1, times = 20) => Array(times).fill([ms, n]);
+    assert.deepEqual([waitFor(), waitFor([], true), waitFor(took(400)), waitFor(took(6000)), waitFor([...took(400, 1, 17), ...took(5000, 1, 3)]), waitFor(took(14000)), waitFor(took(12000, 1, 1)), waitFor(took(200, 1, 2))],
+        [10000, 3000, 3000, 12000, 10000, 15000, 15000, 10000]);
+    // One that is slow and finds next to nothing holds nobody up; one that is slow and finds a lot does, as does a slow line.
+    const { worthWaiting } = await import('../src/sources.js');
+    assert.deepEqual([worthWaiting([]), worthWaiting([...took(900, 50), ...took(14000, 0), ...took(14000, 1, 2)]), worthWaiting([...took(900, 50), ...took(6000, 15)]), worthWaiting(took(7000, 50))], [10000, 4000, 9000, 10500]);
+    // Quick ebooks say nothing about audiobooks, and AudiobookBay always gets its time, also after failing.
+    const { limitOf, takeBackResults, sourceHealth, forgetHealth, SOURCES } = await import('../src/sources.js');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rbsd-times-'));
+    fs.writeFileSync(path.join(dir, 'times.json'), JSON.stringify([['libgen', took(900, 50)], ['librivox', took(5000, 20)]]));
+    takeBackResults(path.join(dir, 'results.json')); fs.rmSync(dir, { recursive: true });
+    sourceHealth.audiobookbay = { status: 'timeout', fails: 5 };
+    assert.deepEqual([limitOf('zlibrary', 'ebooks'), limitOf('librivox', 'audiobooks'), limitOf('audiobookbay', 'audiobooks')], [4000, 7500, 10000]);
+    delete sourceHealth.audiobookbay; forgetHealth();
+    // Its other names are asked when one does not answer, and a page without results is an answer too.
+    const real = globalThis.fetch, asked = [], abb = SOURCES.find(s => s.id === 'audiobookbay');
+    let body = '<title>AudioBook Bay</title><h3 class="archiveTitle">x</h3><div class="post"><div class="postTitle"><h2><a href="/abss/dawn/">Dawn</a></h2></div></div>';
+    globalThis.fetch = async u => { asked.push(new URL(u).host + new URL(u).searchParams.get('s')); if (/\.lu$/.test(new URL(u).host)) throw new Error('refused'); return new Response(body); };
+    try {
+        assert.equal((await abb.search('DAWN'))[0].detailUrl, 'https://audiobookbay.is/abss/dawn/');
+        assert.deepEqual(asked, ['audiobookbay.ludawn', 'audiobookbay.isdawn']);
+        body = '<title>AudioBook Bay</title>'; assert.deepEqual(await abb.search('nothing'), []);
+        body = 'parked'; await assert.rejects(abb.search('dawn'), /did not answer/);
+    } finally { globalThis.fetch = real; }
+    console.log('learned waits: ok');
 }
 // Lectulandia: book cards (search and author pages), the author list a search shows, and the file code in a book page.
 {
@@ -396,6 +453,9 @@ console.log('All sources tests passed.');
     assert.deepEqual(one, { title: 'Emma & Co', author: 'Jane Austen', year: '1936', format: 'epub', filesize: 3e5, language: 'English', source: 'WeLib',
         downloadUrl: 'https://welib.gl/md5/7d765050a3d1c7a281a904e484ba3885', directUrl: 'https://welib.gl/slow_download/7d765050a3d1c7a281a904e484ba3885/0/0', md5: '7D765050A3D1C7A281A904E484BA3885', coverUrl: 'https://img.example/c?a=1&md5=7d765050a3d1c7a281a904e484ba3885' });
     assert.deepEqual([two.format, two.year, two.language, two.filesize, rest.length], ['', '', '', 2e6, 0]);
+    // The picture behind WeLib's own picture server, also one at a LibGen address that is gone.
+    const pic = u => parseWelib(card('b'.repeat(32), 'Dawn', '', '').replace(/src="[^"]+"/, `src="https://img.example/covers/proxy?url=${encodeURIComponent(u)}&amp;key=k"`))[0].coverUrl;
+    assert.deepEqual([pic('https://pics.example//covers299/a.jpg'), pic('https://libgen.is/fictioncovers/3063000/' + 'c'.repeat(32) + '-g.jpg'), pic('javascript:1')], ['https://pics.example//covers299/a.jpg', 'https://libgen.li/fictioncovers/3063000/' + 'c'.repeat(32) + '.jpg', '']);
     assert.equal(welibPageState('<form method="POST" id="captcha-form">'), 'captcha');
     assert.equal(welibPageState('<title>dune - Search - WeLib</title>'), 'solved');
     assert.equal(welibPageState('<title>Redirecting...</title>'), 'loading');
@@ -417,7 +477,365 @@ console.log('All sources tests passed.');
     assert.deepEqual(parseRandombook('{"result":["collection_type_is_unknown"],"isError":true}', 'x'), []);
     assert.equal(randombookMd5(['https://a.example?l=x', 'https://annas-archive.gl/md5/' + 'ab'.repeat(16)]), 'AB'.repeat(16));
     assert.equal(randombookMd5(undefined), '');
-    const { backupLink } = await import('../src/sources.js');
-    assert.equal(await backupLink('https://files.example/a.epub'), '', 'only WeLib and Randombook files have a stand-in');
     console.log('parseRandombook: ok');
+}
+
+// What each library says about its files, and a book that comes without its author.
+{
+    const { parseAbbSearchHtml, parseFadedPage, parsePlanetEbook, parseLit2Go, readDetails, nameBook, postText } = await import('../src/sources.js');
+    const post = (t, info) => `<div class="post"><div class="postTitle"><h2><a href="/abss/x/" rel="bookmark">${t}</a></h2></div><div class="postInfo">Language: English<span>Keywords</span></div><div class="postContent"><p>Posted: 1 May 2026<br />${info}</p></div></div>`;
+    const span = x => `<span style='color:#a00;'>${x}</span>`;
+    const abb = parseAbbSearchHtml(post('Dawn - Ann Example', `Format: ${span('M4B')} / Bitrate: ${span('128 Kbps')}<br />File Size: ${span('1.26')} GBs`) + post('Reup *** Dusk', `Format: ${span('MP3')} / Bitrate: ${span('?')}<br />File Size: ${span('228.5')} MBs`) + post('Noon', ''), 'https://abb.example');
+    assert.deepEqual(abb.map(r => [r.format, r.bitrate, r.filesize]), [['m4b', '128 kbps', 1.26e9], ['mp3', '', 228.5e6], ['', '', 0]]);
+
+    assert.equal(abb[1].title, 'Dusk');
+    assert.equal(postText('<div>x</div><div class="content" style="a">Dawn by <b>Ann Example</b><br />Requirements: .MP3 reader, 95.5 MB<br>Overview: x</div>'), 'Dawn by Ann Example\nRequirements: .MP3 reader, 95.5 MB\nOverview: x');
+
+    const faded = parseFadedPage({ rows: [{ pid: '20990101', title: 'Dawn (Quiet Years #2)', first_publication: 1931, lang: 'en', cover: 'books/20990101/images/cover.jpg', authors: [{ type: 'author', realname: 'Example, Ann' }, { type: 'illustrator', realname: 'Sample, Bo' }] }, { pid: '../x', title: 'Bad' }] });
+    assert.deepEqual(faded.map(r => [r.author, r.year, r.directUrl]), [['Example, Ann', '1931', 'https://www.fadedpage.com/link.php?file=20990101.epub']]);
+
+    const planet = [{ link: 'https://www.planetebook.com/dawn/', title: { rendered: 'Dawn' }, content: { rendered: '<style>x</style><p>Dawn</p><p>Ann Example , 1883</p><a href="/free-ebooks/dawn.epub">ePUB</a>' } }, { link: 'x', title: { rendered: 'Dusk' }, content: { rendered: 'a page about dawn' } }];
+    assert.deepEqual(parsePlanetEbook(planet, 'the dawn').map(r => [r.title, r.author, r.year, r.directUrl]), [['Dawn', 'Ann Example', '1883', 'https://www.planetebook.com/free-ebooks/dawn.epub']]);
+    assert.equal(parsePlanetEbook(planet, 'noon').length, 0);
+
+    const lit = parseLit2Go('<figure> <a href="#"><img data-src="https://etc.usf.edu/lit2go/static/1.png"></a> <figcaption class="title"> <a href="https://etc.usf.edu/lit2go/1/dawn/">Dawn</a> </figcaption> <figcaption class="author"> by <a href="#">Ann Example</a> </figcaption></figure><figure>nothing</figure>');
+    assert.deepEqual(lit.map(r => [r.title, r.author, r.pageUrl]), [['Dawn', 'Ann Example', 'https://etc.usf.edu/lit2go/1/dawn/']]);
+    assert.deepEqual([readDetails('<i></i> Páginas: 412</div> Publicado en: 1965</div>'), readDetails('📖 787 páginas aprox.', { year: '1' }), readDetails('nothing')], [{ pages: '412', year: '1965' }, { pages: '787' }, {}]);
+
+    const named = async (b, o) => { await nameBook(b, o); return [b.title, b.author || '']; };
+    assert.deepEqual(await named({ title: 'Dawn: A Quiet Year - Ann Example', source: 'AudiobookBay' }), ['Dawn: A Quiet Year', 'Ann Example']);
+    assert.deepEqual(await named({ title: 'Ann Example - Dawn', source: 'AudiobookBay' }, { author: 'Ann Example' }), ['Dawn', 'Ann Example'], 'the page names the author');
+    assert.deepEqual(await named({ title: 'Ann Example - Bo Sample', source: 'Elsewhere' }), ['Ann Example - Bo Sample', ''], 'nobody to ask: left alone');
+    assert.deepEqual(await named({ title: 'Dawn - Ann Example', author: 'Bo Sample' }), ['Dawn - Ann Example', 'Bo Sample']);
+    // Nobody names the author: the other libraries do, when enough of them agree.
+    const lib = (...l) => async () => l.map(([title, author, source]) => ({ title, author, source })), prince = 'Quiet Prince (Narrated by Cy Other)';
+    const agree = [['Quiet Prince', 'Ann Example', 'A'], ['The Quiet-Prince (2005)', 'Ann Example', 'B'], ['Quiet Prince', 'Ann Example, Bo Sample', 'B'], ['Quiet Prince: A Guide', 'Di Else', 'A']];
+    const found = { title: prince, source: 'Elsewhere' };
+    await nameBook(found, { find: lib(...agree) });
+    assert.deepEqual([found.title, found.author, found.narrator], ['Quiet Prince', 'Ann Example', 'Cy Other']);
+    assert.deepEqual(await named({ title: prince }, { find: lib(...agree.slice(0, 2)) }), ['Quiet Prince', ''], 'two are too few');
+    assert.deepEqual(await named({ title: prince }, { find: lib(...agree, ['Quiet Prince', 'Di Else', 'C']) }), ['Quiet Prince', ''], 'they do not agree');
+    assert.deepEqual(await named({ title: prince }, { find: lib(...agree.map(([t, a]) => [t, a, 'A'])) }), ['Quiet Prince', ''], 'one library alone');
+    assert.deepEqual(await named({ title: prince }, { find: async () => { throw new Error('down'); } }), ['Quiet Prince', '']);
+    // A line on which nothing answers holds a book up for ten seconds at most (here a twentieth), and what did answer counts.
+    const { SOURCES } = await import('../src/sources.js'), all = SOURCES.splice(0), real = globalThis.setTimeout, says = source => async () => [1, 2].map(n => ({ title: 'Quiet Prince', author: 'Ann Example', source, year: String(2000 + n), format: n > 1 ? 'pdf' : 'epub' }));
+    globalThis.setTimeout = (f, ms, ...a) => real(f, ms > 2000 ? ms / 20 : ms, ...a);
+    const made = (id, search) => SOURCES.push({ id, name: id, source: id, kinds: ['ebooks'], search }), t = Date.now();
+    made('silent', () => new Promise(() => {}));
+    assert.deepEqual(await named({ title: prince }, { find: true }), ['Quiet Prince', '']);
+    assert.ok(Date.now() - t < 1000, `held up for ${Date.now() - t} ms`);
+    made('one', says('one')); made('two', says('two'));
+    assert.deepEqual(await named({ title: prince }, { find: true }), ['Quiet Prince', 'Ann Example']);
+    globalThis.setTimeout = real; SOURCES.splice(0, 9, ...all);
+    console.log('details and names: ok');
+}
+
+// Covers and details from each library itself, and files that are no longer there.
+{
+    const { parsePlanetEbook, parseWikisourcePages, readLibgenRecord, readDetails, postCover, readRapidgator, isAudiobook, wantsMore, archivePeople } = await import('../src/sources.js');
+    const img = (w, f) => `<img decoding="async" width="${w}" height="424" src="https://www.planetebook.com/wp-content/uploads/${f}" alt>`;
+    const [planet] = parsePlanetEbook([{ link: 'https://www.planetebook.com/dawn/', title: { rendered: 'Dawn' }, content: { rendered: `<img src="/x/text.png" width="120">${img(350, 'dawn.png')}${img(240, 'other.jpg')}<p>Dawn</p><a href="/free-ebooks/dawn.epub">ePUB</a>` } }], 'dawn');
+    assert.equal(planet.coverUrl, 'https://www.planetebook.com/wp-content/uploads/dawn.png');
+
+    const wiki = pageimage => parseWikisourcePages([{ title: 'Dawn', pageimage, thumbnail: { source: 'https://wiki.example/x.jpg' }, revisions: [{ slots: { main: { content: '{{header | title = Dawn | author = Ann Example}}' } } }] }])[0].coverUrl;
+    assert.deepEqual([wiki('Dawn_title_1911.jpg'), wiki('Dawn_map.png')], ['https://wiki.example/x.jpg', ''], 'a drawing from the text is no cover');
+
+    const record = '<td rowspan=2><a href="/fictioncovers/1/a.jpg"><img src="/fictioncovers/1/a.jpg" width=300></a></td><td>Title: Dawn<br> Series: Quiet Years 2<br> Author(s): Example, Ann ; Sample, Bo <br> Publisher: Press<br> Year: 2008;1985<br> Pages: 310<br> ISBN: 1<br></td>';
+    assert.deepEqual(readLibgenRecord(record, 'https://lib.example'), { coverUrl: 'https://lib.example/fictioncovers/1/a.jpg', series: 'Quiet Years 2', author: 'Example, Ann; Sample, Bo', year: '2008', pages: '310' });
+    assert.deepEqual(readLibgenRecord(record, 'https://lib.example', { coverUrl: 'x', series: 'x', author: 'x', year: 'x', pages: 'x' }), {}, 'what the search said stays');
+    assert.deepEqual(readLibgenRecord('<p>busy</p>', 'https://lib.example'), {});
+    assert.equal(wantsMore({ source: 'Randombook' }), 'show');
+
+    assert.deepEqual(readDetails('<li> <strong>Year Published:</strong> 1892 </li>'), { year: '1892' });
+    assert.equal(postCover('<img src="https://x.example/before.png"><div class="content" style="a"><img src="https://forum.mobilism.org/images/smilies/a.gif"> <img src="https://pics.example/a.jpg?a=1&amp;b=2">'), 'https://pics.example/a.jpg?a=1&b=2');
+
+    const said = (status, html, cookie, to) => { const h = new Headers(to ? { location: to } : {}); h.append('set-cookie', 'lang=en; path=/'); if (cookie) h.append('set-cookie', cookie); return readRapidgator(status, h, html); };
+    const live = said(200, '<div>Downloading: Dawn.m4b</div> File size: <strong>742.2 MB</strong>');
+    assert.deepEqual([live.gone, Math.round(live.filesize / 1e6) > 700], [undefined, true]);
+    assert.deepEqual(said(302, '', 'fnf=1; path=/', 'https://rapidgator.net/article/premium'), { gone: true });
+    for (const x of [said(302, '', '', 'https://rapidgator.net/article/premium'), said(302, '', 'fnf=1', 'https://rapidgator.net/login'), said(503, 'busy'), said(200, '<title>Just a moment...</title>')]) assert.deepEqual(x, {}, 'anything else is no reason to hide a book');
+
+    assert.equal(archivePeople(['Austen, Jane, 1775-1817', 'Thomson, Hugh, 1860-1920, ill', 'R. & R. Clark, Ltd. (1896) bkp CU-BANC']), 'Austen, Jane');
+    assert.equal(archivePeople(['Love, Clyde E. (Clyde Elton), b. 1882', 'Rainville, Earl David, 1907-', 'Doyle, Arthur Conan, Sir, 1859-1930, author']), 'Love, Clyde E. (Clyde Elton); Rainville, Earl David; Doyle, Arthur Conan, Sir');
+    assert.equal(archivePeople(['Paget, Sidney, 1861-1908, ill. ill']), 'Paget, Sidney, ill. ill', 'nobody else to name');
+    assert.deepEqual(readDetails('Más libros de Ann Example&nbsp;»', { author: 'Varios autores' }), { author: 'Ann Example' });
+    const audio = [['Dawn (Audiobook)', ['folksoundomy_audiobooks']], ['Dawn S10E02', ['opensource_audio']], ['Book Review: Dawn', ['opensource_audio']], ['Dawn Podcast', ['opensource_audio']], ['A Review of the Year', ['librivoxaudio']], ['Previewing Dawn, read by the author', []]];
+    assert.deepEqual(audio.map(([title, collection]) => isAudiobook({ title, collection })), [true, false, false, false, true, true]);
+    console.log('covers, details and gone files: ok');
+}
+
+// A whole streamed search against made-up libraries: one answers, some only know the title, two are down, one shows a check.
+{
+    const real = globalThis.fetch, asked = [];
+    const json = x => new Response(JSON.stringify(x));
+    const rows = ['epub', 'mobi', 'pdf'].map((x, i) => ({ id: String(i), title: 'Dawn', author: ['Example, Ann'], year: 1900, language: 'eng', fileExtension: x, fileSize: 1e6 }));
+    let known, early = false;
+    const retried = new Promise(ok => { known = ok; });
+    globalThis.fetch = async (url, init = {}) => {
+        const u = new URL(String(url)), body = String(init.body || '');
+        asked.push(u.host + ' ' + decodeURIComponent((u.search + body).replace(/\+/g, ' ')));
+        if (u.pathname === '/api/search/by-params') return json({ result: { books: rows } });
+        if (u.host === 'www.fadedpage.com') {
+            if (body !== 'title=dawn') return json({ rows: [] });
+            known();
+            return json({ rows: [{ pid: '20990101', title: 'Dawn', lang: 'en', authors: [{ type: 'author', realname: 'Example, Ann' }] }] });
+        }
+        // Slow, but the libraries that only know the title are asked again before it answers.
+        if (u.host === 'www.planetebook.com' && !/search=dawn(&|$)/.test(u.search)) { early = await Promise.race([retried.then(() => true), new Promise(ok => setTimeout(ok, 1500, false))]); return json([]); }
+        if (u.host === 'archive.org') return new Response('', { status: 503 });
+        if (/libgen/.test(u.host)) throw new Error('refused');
+        if (u.host === 'royallib.com') return new Response('<title>Check</title><noscript>Please enable JavaScript to get a CAPTCHA challenge</noscript>');
+        return new Response('', { status: 404 });
+    };
+    const search = async extra => (await (await worker.fetch(new Request('http://x/search/all?q=dawn+ann+example&sources=libgen,archive,fadedpage,gutenberg,randombook,planetebook,royallib' + extra))).text()).trim().split('\n').map(l => JSON.parse(l));
+    const events = await search('&stream=1'), done = Object.fromEntries(events.filter(e => e.done).map(e => [e.done, e.status])), last = events.at(-1).final;
+    globalThis.fetch = real;
+    assert.deepEqual([done.libgen, done.archive, done.royallib, done.fadedpage, done.gutenberg], ['error', 'error', 'error', 'ok', 'ok'], 'a library that is down is not one with nothing');
+    assert.ok(early, 'the title alone is asked for as soon as three results agree on it');
+    assert.ok(!asked.some(a => /^archive\.org|libgen.*(req|q)=dawn(&|$)/.test(a) && !/example/.test(a)), 'and not from those that are down');
+    assert.deepEqual(last.results.map(r => [r.title, r.author]), Array(4).fill(['Dawn', 'Ann Example']));
+    // The same search again: the same results in the same order, with what /resolve found out since.
+    getResult(last.results[0].id).pages = '99';
+    for (const extra of ['&stream=1', '']) {
+        const [again] = await search(extra);
+        assert.deepEqual(again.results.map(r => r.id), last.results.map(r => r.id), 'repeated' + extra);
+        assert.equal(again.results[0].pages, '99', 'what was found since' + extra);
+    }
+    console.log('streamed search: ok');
+}
+
+// LibGen: the series apart from the title, the edition in brackets, and rows with a blank picture instead of a cover.
+{
+    const { parseLibgen } = await import('../src/sources.js');
+    const row = (n, title, pages, img = `/covers/0/${n}-s.jpg`) => `<tr><td><a href="edition.php?id=${n}"><img src="${img}"></a></td><td>${title} <nobr><span>b</span></nobr></td><td>Example, Ann</td><td>Press</td><td>1901</td><td>English</td><td>${pages}</td><td>1 MB</td><td>epub</td><td><a href="/ads.php?md5=${String(n).repeat(32)}">x</a></td></tr>`;
+    const a = (t, i = '') => `<a data-x="1" href="edition.php?id=7">${t} <i>${i}</i></a>`;
+    const rs = parseLibgen(`<table id="tablelibgen"><tr><th>Title</th></tr>${row(1, '<b>Quiet Years 02</b><br>' + a('Dawn', '1st ed'), '276 / 276')}${row(2, a('Dusk', 'pb') + '<br><a href="edition.php?id=7"><i><font color="green"> 9780547928227</font></a></i>', '0 / liii, 418 pages', '/img/blank.png')}${row(3, '<b><a href="series.php?id=1">Comic </a>' + a('', '#133 1956-jul') + '</b><br>' + a('Noon'), '0')}${row(4, '<b><a href="series.php?id=1">Magazine </a>' + a('', '2015-2 vol. 312') + '</b>', '9')}</table>`, 'https://libgen.example');
+    assert.deepEqual(rs.map(r => [r.title, r.series, r.pages, r.coverUrl, r.isbn]), [
+        ['Dawn (1st ed)', 'Quiet Years 02', '276', 'https://libgen.example/covers/0/1-s.jpg', ''], ['Dusk', '', '418', '', '9780547928227'],
+        ['Comic #133 1956-jul · Noon', '', '', 'https://libgen.example/covers/0/3-s.jpg', ''], ['Magazine 2015-2 vol. 312', '', '9', 'https://libgen.example/covers/0/4-s.jpg', '']]);
+    const crowd = (join, n) => parseLibgen('<table id="tablelibgen"><tr><th>Title</th></tr>' + row(5, a('Noon'), '9').replace('Example, Ann', Array(n).fill('Example, Ann').join(join)) + '</table>', 'https://libgen.example')[0].author;
+    assert.deepEqual([crowd('; ', 2), crowd('; ', 12), crowd(' & ', 12)], ['Example, Ann; Example, Ann', Array(7).fill('Example, Ann').join('; '), Array(6).fill('Example, Ann').join(' & ')]);
+    console.log('parseLibgen: ok');
+}
+
+// RoyalLib's results page and AudiobooksBee's posts.
+{
+    const { parseRoyalLib, parseAudiobooksBee, parseAbbSearchHtml } = await import('../src/sources.js');
+    const li = (id, title, author) => `<li><a class="pp-btitle" href="//royallib.com/book/x/b${id}.html" data-rl-id="${id}">${title}</a> <span class="pp-bauthor"><a href="#">${author}</a></span></li>`;
+    assert.deepEqual(parseRoyalLib(`<div id="pp-books"><ul>${li(1, 'Dawn', 'Example Ann')}${li(2, 'Идиот', 'Достоевский Федор Михайлович')}${li(3, 'Le Petit Prince', 'de Saint-Exupéry Antoine')}</ul></div>`).map(r => [r.title, r.author, r.language, r.downloadUrl]), [
+        ['Dawn', 'Ann Example', '', 'https://royallib.com/book/x/b1.html'], ['Идиот', 'Федор Михайлович Достоевский', 'ru', 'https://royallib.com/book/x/b2.html'], ['Le Petit Prince', 'Antoine de Saint-Exupéry', '', 'https://royallib.com/book/x/b3.html']]);
+    assert.deepEqual(parseRoyalLib('<p>nothing</p>'), []);
+    const post = (title, text = '', file = 'https://rg.to/file/a1/Dawn.m4b.html') => ({ title: { rendered: title }, link: 'https://bee.example/a/', content: { rendered: `<p>${text}</p><a href="https://bee.example/other/">x</a><a href="${file}">Download</a>` }, _embedded: { 'wp:featuredmedia': [{ source_url: 'https://bee.example/a.webp' }] } });
+    const bee = parseAudiobooksBee([post('Dawn By Ann Example', 'Narrated by: Cy Example<br />Series: Quiet Years, Book 2<br />Length: 8 hrs and 25 mins<br />Release date: 10-03-23'), post('Dusk | Bo Example Audiobook Download'), post('Noon By Ann Example (Read By Cy Example)', 'Release date: 01-01-98'),
+        post('Night AudioBook Free Download', 'Night AudioBook Free Download</p><p>Written by: Ann Example, Bo Example</p><p>Narrated by: Cy Example'), post('Dawn By Ann Example Link Updated'), post('Never By Ann Example', '', 'https://bee.example/join/')]);
+    assert.deepEqual(bee.map(r => [r.title, r.author, r.narrator, r.length, r.year]), [['Dawn', 'Ann Example', 'Cy Example', '8 h 25 min', '2023'], ['Dusk', 'Bo Example', '', '', ''], ['Noon', 'Ann Example', 'Cy Example', '', '1998'],
+        ['Night', 'Ann Example, Bo Example', 'Cy Example', '', ''], ['Dawn', 'Ann Example', '', '', '']], 'a post without a file is no result');
+    assert.deepEqual([bee[0].downloadUrl, bee[0].format, bee[0].coverUrl, bee[0].series], ['https://rg.to/file/a1/Dawn.m4b.html', 'm4b', 'https://bee.example/a.webp', 'Quiet Years, Book 2']);
+    const abb = rate => parseAbbSearchHtml(`<div class="post"><div class="postTitle"><h2><a href="/abss/x/" rel="bookmark">Dawn</a></h2></div><div class="postContent"><p>Format: <span>MP3</span> / Bitrate: <span>${rate}</span></p></div></div>`)[0].bitrate;
+    assert.deepEqual(['Mixed', '64 Kbps', '1411 kbps', '44.1 kHz', '62.8 kbps'].map(abb), ['', '64 kbps', '1411 kbps', '', '62 kbps']);
+    console.log('RoyalLib, AudiobooksBee: ok');
+}
+
+// A detail page's address comes from the site: nothing on this network is asked.
+{
+    const { getPublic } = await import('../src/sources.js'); let asked = 0;
+    const local = http.createServer((q, a) => { asked++; a.end('x'); }); await new Promise(ok => local.listen(0, '127.0.0.1', ok));
+    await assert.rejects(getPublic(`http://127.0.0.1:${local.address().port}/`, 3000)); assert.equal(asked, 0); local.close();
+}
+// Z-Library plants a made-up book named after the search in every answer.
+{
+    const { parseZlibCards } = await import('../src/sources.js');
+    const card = (title, author, publisher) => `<z-bookcard id="1" href="/book/a/b.html" download="/dl/a" deleted="0" publisher="${publisher}" language="english" year="2001" extension="pdf" filesize="7.75 MB"><img data-src=""><div slot="title">${title}</div><div slot="author">${author}</div></z-bookcard>`;
+    assert.deepEqual(parseZlibCards(card('night trains', 'night trains', 'night trains') + card('Night Trains', 'Ann Example', 'Example Press') + card('Ann Example', 'Ann Example', 'Example Press'), 'https://z.example').map(r => r.title), ['Night Trains', 'Ann Example']);
+}
+
+// A library that found nothing is asked again the way the others spell it, and an ISBN goes out without its hyphens.
+{
+    const { SOURCES } = await import('../src/sources.js'), asked = [];
+    const book = (title, source) => ({ title, author: 'Ann Example', source, language: 'en', format: 'epub', downloadUrl: 'https://' + source + '.example/' + title, directUrl: 'https://' + source + '.example/' + title });
+    SOURCES.push({ id: 'aaa', source: 'aaa', kinds: ['ebooks'], search: async () => [...'abcdef'].map(x => book('Quiet Garden ' + x, 'aaa')) }, { id: 'bbb', source: 'bbb', kinds: ['ebooks'], search: async q => { asked.push(q); return q === 'quiet garden' ? [book('Quiet Garden', 'bbb')] : []; } });
+    const search = async q => (await (await worker.fetch(new Request('http://x/search/all?mode=ebooks&sources=aaa,bbb&q=' + encodeURIComponent(q)))).json()).results;
+    assert.equal((await search('quiet gardan'))[0].source, 'bbb'); await search('quiet garden f'); await search('978-0-547-92822-7');
+    assert.deepEqual(asked, ['quiet gardan', 'quiet garden', 'quiet garden f', '9780547928227']);
+    SOURCES.splice(-2);
+}
+
+// What an answer is remembered for: the same words, kind and choices. One the page asked for has no links yet: they are looked up for the API.
+{
+    const { SOURCES, forgetHealth } = await import('../src/sources.js'), had = SOURCES.splice(0); let asked = 0;
+    forgetHealth();
+    keptAnswers.clear();
+    const lib = (id, kinds) => SOURCES.push({ id, source: 'Library Genesis', kinds, search: async q => { asked++; return [{ title: q.slice(-9), author: 'Ann Example', source: 'Library Genesis', language: 'en', format: 'epub', downloadUrl: 'https://a.example/' + asked }]; }, resolve: async l => l.forEach(r => { r.directUrl = r.downloadUrl + '.epub'; }), resolveOne: async r => { r.directUrl = r.downloadUrl + '.epub'; } });
+    lib('libgen', ['ebooks']); lib('audiobookbay', ['audiobooks']);
+    const ask = async u => { const t = await (await worker.fetch(new Request('http://x/search/all?q=' + u))).text(); const o = JSON.parse(t.trim().split('\n').at(-1)); return [(o.final || o).results.length, asked]; };
+    const long = 'quiet '.repeat(40);
+    assert.deepEqual([await ask('dawn&stream=1'), await ask('DAWN&stream=1'), await ask('dawn&links=direct'), await ask('dawn'), await ask('dusk'), await ask('dusk&stream=1'), await ask('dawn&mode=audiobooks'), await ask('dawn&lang=fr'), await ask(long + 'one'), await ask(long + 'two')],
+        [[1, 1], [1, 1], [1, 1], [1, 1], [1, 2], [1, 2], [1, 3], [0, 4], [1, 5], [1, 6]]);
+    assert.ok([...keptAnswers.values()].every(a => a.until > Date.now() + 590e3), 'ten minutes, audiobooks too');
+    forgetHealth(); SOURCES.splice(0, SOURCES.length, ...had);
+}
+
+// What counts as a match, and what comes first.
+{
+    const { titleWordsOf, spelled } = await import('../src/sources.js');
+    const r = (title, author, more) => ({ title, author, source: 'Test', language: 'en', format: 'epub', directUrl: 'https://files.example/' + Math.random(), ...more });
+    const rank = (rows, q, mode = 'ebooks') => mergeAndRank(rows, q, mode).map(x => x.title + (x.loose ? ' ~' : ''));
+    // One letter off still finds the book, a little behind the right spelling. Short words and numbers have to be right.
+    assert.deepEqual([relevance({ title: 'The Hobbit' }, 'hobit'), relevance({ title: 'Dune' }, 'dume'), relevance({ title: 'Emma 19845' }, '19846'), relevance({ title: 'Trees', author: 'Terri Sample' }, 'terry example')], [0.9, 0, 0, 0]);
+    assert.deepEqual(rank([r('Mdidlemarch', 'George Eliot'), r('Middlemarch', 'George Eliot')], 'middlemarch'), ['Middlemarch', 'Mdidlemarch']);
+    // Most results spell it another way than the search: theirs counts. Not when nearly all have it as typed, nor for a plural.
+    const many = (n, t) => Array.from({ length: n }, (_, i) => r(t + ' ' + 'abcdefgh'[i], 'Ann Example'));
+    assert.deepEqual([spelled('harry poter', many(6, 'Harry Potter')), spelled('harry poter', [...many(6, 'Harry Potter'), ...many(8, 'Harry Poter')]), spelled('harry poter', [...many(6, 'Harry Potter'), ...many(8, 'Harry Poter'), ...many(8, 'Harry Poter')]), spelled('dragons', many(8, 'Dragon'))], ['harry potter', 'harry potter', 'harry poter', 'dragons']);
+    assert.equal(rank([r('Harry Poter si', 'Ann Example'), ...many(6, 'Harry Potter')], 'harry poter')[0].slice(0, 12), 'Harry Potter');
+    // Nothing like the search: the closest are shown, and marked so the page need not call one the best match.
+    assert.deepEqual(rank([r('Garden Birds', 'Bo Example'), r('City Birds', 'Bo Example')], 'kitchen confidential', 'audiobooks').filter(t => t.endsWith(' ~')).length, 2);
+    assert.deepEqual(rank([r('Kitchen Confidential', 'Ann Example'), r('Garden Birds', 'Bo Example')], 'kitchen confidential'), ['Kitchen Confidential']);
+    // A file named after somebody's search is no book by that name.
+    assert.deepEqual(rank([r('tolkein hobit', 'tolkein hobit'), r('Hobit', 'J.R.R. Tolkien')], 'tolkein hobit'), ['Hobit', 'Tolkein Hobit ~']);
+    assert.deepEqual(rank([r('9780547928227', ''), r('The Hobbit', 'J.R.R. Tolkien')], '9780547928227'), ['The Hobbit', '9780547928227 ~']);
+    // A search for a writer brings their books first, then the ones about them.
+    assert.deepEqual(rank([r('Jane Austen', 'Bo Example'), r('Emma', 'Jane Austen'), r('Persuasion', 'Jane Austen'), r('Lady Susan', 'Jane Austen')], 'jane austen').at(-1), 'Jane Austen');
+    // Somebody whose name only holds the writer's, and a book of that name by another than nearly all others say, come last.
+    const kings = [r('Birds', 'Ann Example Brown'), r('Dawn', 'Ann Example'), r('Dusk', 'Ann Example'), r('Noon', 'Ann Example')];
+    assert.equal(rank(kings, 'ann example').at(-1), 'Birds');
+    assert.equal(rank([...[1, 2, 3].map(i => r('Class ' + i, 'Physics Example')), r('Physics', 'Ann Example')], 'physics')[0], 'Physics', 'a subject, no writer');
+    assert.equal(mergeAndRank([r('Dawn', 'Bo Sample'), ...[1, 2, 3].map(i => r('Dawn', 'Ann Example', { language: 'fr', format: ['epub', 'mobi', 'pdf'][i - 1] }))], 'dawn', 'ebooks').at(-1).author, 'Bo Sample');
+    // Titles are the same with or without their article and small words.
+    assert.deepEqual(rank([r('Murder on the Orient Express Companion Tales', 'Bo Example'), r('Murder on the Orient Express', 'Agatha Christie')], 'murder orient express')[0], 'Murder on the Orient Express');
+    // "ender" is part of the title, whatever one mixed-up record says.
+    const games = [r("Ender's Game", 'Orson Scott Card'), r("Ender's Game", 'Orson Scott Card'), r('Ender', "Ender's Game")];
+    assert.equal(titleWordsOf("ender's game", games), '');
+    assert.equal(titleWordsOf('dawn ann example', [r('Dawn', 'Ann Example'), r('Dawn', 'Ann Example')], 3), '', 'not enough of them yet');
+    // Advanced search: any way of writing a language, and a zip of MP3s is MP3.
+    const pick = (o, x) => mergeAndRank([r('Dawn', 'Ann Example', x)], 'dawn', 'audiobooks', { formats: [], sources: [], yearFrom: 0, yearTo: 0, ...o }).length;
+    assert.deepEqual([pick({ lang: 'ca' }, { language: 'Catalan' }), pick({ lang: 'swedish' }, { language: 'sv' }), pick({ lang: 'ca' }, { language: 'Spanish' })], [1, 1, 0]);
+    assert.deepEqual([pick({ formats: ['mp3'] }, { holds: 'mp3', format: 'zip' }), pick({ formats: ['mp3'] }, { format: 'zip' }), pick({ formats: ['mp3'] }, { format: 'm4b' })], [1, 0, 0]);
+    // The same title in another language is another book.
+    assert.equal(mergeAndRank([r('Dune', 'Ann Example'), r('Dune', 'Ann Example', { language: 'fr' }), r('Dune', 'Ann Example')], 'dune', 'ebooks').length, 2);
+    // A library that failed or took long a moment ago is not waited for.
+    // A library that keeps failing rests, longer each time, but not when nothing answered at all.
+    const { noteFailures } = await import('../src/sources.js');
+    const h = { a: { status: 'ok' }, b: { status: 'error', at: 0 }, c: { status: 'unavailable' } };
+    for (let i = 0; i < 2; i++) noteFailures(['a', 'b', 'c'], h, 1000);
+    assert.deepEqual([h.b.fails, h.b.until], [2, undefined]);
+    noteFailures(['a', 'b', 'c'], h, 1000); assert.equal(h.b.until, 1000 + 600e3);
+    for (let i = 0; i < 9; i++) noteFailures(['a', 'b', 'c'], h, 1000);
+    assert.equal(h.b.until, 1000 + 6 * 3600e3); assert.equal(h.c.fails, undefined, 'one that waits for a person does not rest');
+    const down = { a: { status: 'error' }, b: { status: 'timeout' } }; for (let i = 0; i < 5; i++) noteFailures(['a', 'b'], down, 1000);
+    assert.equal(down.a.fails, undefined, 'the connection of the server itself');
+    const { wasSlow } = await import('../src/sources.js');
+    assert.deepEqual([undefined, { status: 'ok', ms: 900, at: 1e6 }, { status: 'ok', ms: 9000, at: 1e6 }, { status: 'error', ms: 90, at: 1e6 }, { status: 'error', ms: 90, at: 1e6 - 11 * 60e3 }].map(h => wasSlow(h, 1e6)), [false, false, true, true, false]);
+    console.log('ranking: ok');
+}
+
+{   // LibGen's covers: asked for as from its own site, and from the next mirror when one sends an empty picture.
+    const { fetchCover } = await import('../src/sources.js'), was = globalThis.fetch, asked = [];
+    globalThis.fetch = async (u, init) => { const { pathname } = new URL(u); asked.push(new Headers(init.headers).get('referer')); return pathname.endsWith('none.jpg') ? new Response('', { status: 404 }) : new Response(new Uint8Array(asked.length === 1 ? 0 : 9), { headers: { 'content-type': 'image/jpeg' } }); };
+    try {
+        assert.equal((await fetchCover('https://libgen.gl/covers/1/a.jpg', 1e6)).buf.length, 9);
+        assert.deepEqual(asked, ['https://libgen.gl/', 'https://libgen.gl/']);
+        assert.equal(await fetchCover('https://libgen.gl/covers/1/none.jpg', 1e6), null);
+        globalThis.fetch = async () => { throw new Error('slow'); };
+        await assert.rejects(fetchCover('https://libgen.gl/covers/1/a.jpg', 1e6));
+    } finally { globalThis.fetch = was; }
+    console.log('covers: ok');
+}
+
+{   // The open libraries, each in its own shape (invented books).
+    const { parseGreyMap, parseGreyBook, parseGutenbergAu, parseWolne, parseOpds, parseLiber, parseAdamastor, parseLittbank, parseThoth, parseStorynory, readDetails } = await import('../src/sources.js');
+    const brief = r => r && [r.title, r.author, r.year, r.format, r.language].join(' | ');
+
+    // A year only the text about the book gives, and not another book's.
+    const pg = (text, title = 'A Quiet Year; or, Home', source = 'Project Gutenberg') => readDetails(`<style>x{}</style><p>${text}</p>`, { title, source }).year;
+    assert.deepEqual([pg('"A Quiet Year; Or, Home" by <a>Ann Example</a> is a Gothic novel published in 1818. More.'), pg('A Quiet Year is a novel published in two parts in 1605 and 1615.'), pg('A Quiet Year is a play. The Long River was published in 1901.'),
+        pg('A Quiet Year was published in 1901.', undefined, 'Lectulandia'), readDetails('<a href="https://x.example/category/anos/2024/" class="ast-button ast-badge-tax">2024</a>').year], ['1818', '1605', undefined, undefined, '2024']);
+
+    // Global Grey: a page and its text in either order, the exact name first, else the nearest one left.
+    const loc = p => `<url><loc>https://www.globalgreyebooks.com/${p}</loc></url>`;
+    const map = parseGreyMap([loc('about.html'), loc('online-ebooks/ann-example_quiet-year_complete-text.html'), loc('quiet-year-ebook.html'), loc('book-page/examples-tales-the-long-river-ebook.html'), loc('online-books-2/bo-sample_long-river_complete-text.html')].join(''));
+    assert.deepEqual(map.map(b => [b.title, b.author, b.pageUrl.slice(33)]), [['quiet year', 'ann example quiet year', 'quiet-year-ebook.html'], ['examples tales the long river', 'bo sample long river', 'book-page/examples-tales-the-long-river-ebook.html']]);
+    const grey = parseGreyBook(`<h1 class="book-title"> A Quiet Year </h1> <p class="book-byline"> by <a href="x">Ann Example</a> </p><img
+        src="https://www.globalgreyebooks.com/content/book-covers/quiet.jpg"><dt>First published</dt> <dd>1909</dd><dt>Series</dt><dd>Garden Tales: No. 3</dd>
+        <a href="https://www.globalgreyebooks.com/ebooks/quiet.pdf">PDF</a><a href="https://www.globalgreyebooks.com/ebooks/quiet.epub">EPUB</a><img src="https://www.globalgreyebooks.com/content/book-covers/another.jpg">`, 'https://x/');
+    assert.deepEqual([brief(grey), grey.series, grey.coverUrl.slice(-9), grey.directUrl.slice(-10)], ['A Quiet Year | Ann Example | 1909 | epub | en', 'Garden Tales 3', 'quiet.jpg', 'quiet.epub']);
+    assert.equal(parseGreyBook('<h1>Gone</h1>', 'https://x/'), null);
+
+    // Gutenberg Australia: books stand under their writer; one without a file to keep is left out.
+    const au = parseGutenbergAu(`<b>A -</b><p><b>Ann McEXAMPLE (1871-1950)</b></p><ul><li>A Quiet Year (1933)--<a href="/ebooks01/01.txt">Text</a>--<a href="/ebooks01/01h.html">HTML</a>--<a href= "/epub-ebooks/A Quiet Year - Ann.epub">EPUB</a></li>
+        <li>2. The Long River--<a href="/ebooks01/02.txt">Text</a> </li><li>Only a Page--<a href="/ebooks01/03h.html">HTML</a></li></ul><b>Novels</b><ul><li>Dawn<br>and other tales--<a href="/epub-ebooks/Dawn.epub">EPUB</a></li></ul>
+        <!-- <li>Hidden--<a href="/epub-ebooks/H.epub">EPUB</a></li> --><b>J S (Jo Sam) SAMPLE (Mrs X) (1900-1960) a.k.a. Y</b><ul><li>Dusk--<a href="/epub-ebooks/Dusk.epub">EPUB</a></li></ul><b>TALES BY UNKNOWN AUTHORS:</b><ul><li>Noon--<a href="/epub-ebooks/Noon.epub">EPUB</a></li></ul>`);
+    assert.deepEqual(au.map(brief), ['A Quiet Year | Ann McExample | 1933 | epub | en', 'The Long River | Ann McExample |  | txt | en', 'Dawn | Ann McExample |  | epub | en', 'Dusk | J S Sample |  | epub | en', 'Noon |  |  | epub | en']);
+    assert.equal(au[0].directUrl, 'https://gutenberg.net.au/epub-ebooks/A%20Quiet%20Year%20-%20Ann.epub');
+
+    // Wolne Lektury: recordings only where there are some.
+    const pl = [{ title: 'Rok', author: 'Anna Przykład', slug: 'rok', cover: 'book/cover/rok.jpg', has_audio: true }, { title: 'Rzeka', author: 'Bo', slug: 'rzeka', cover: '', has_audio: false }, { title: 'x', slug: '../x' }];
+    assert.deepEqual([parseWolne(pl, 'ebooks').map(r => r.directUrl.slice(23)), parseWolne(pl, 'audiobooks').map(r => [r.format, r.holds, r.directUrl.slice(23)])], [['/media/book/epub/rok.epub', '/media/book/epub/rzeka.epub'], [['zip', 'mp3', '/katalog/zip/rok_mp3.zip']]]);
+
+    // OPDS: EPUB before PDF, no entry without a file, one author after the other.
+    const [opds, none] = parseOpds(`<feed><title>All</title><entry><title>Un a&#241;o</title><author><name>Example, Ann</name></author><author><name>Bo Sample</name></author><dcterms:language>es</dcterms:language><dcterms:issued>1905-01-01</dcterms:issued>
+        <link type="text/html" href="https://x.example/book" rel="alternate"/><link type="application/pdf" href="https://x.example/f?id=1&amp;f=pdf" rel="http://opds-spec.org/acquisition"/><link type="application/epub+zip" href="https://x.example/f?id=1&amp;f=epub" rel="http://opds-spec.org/acquisition/open-access"/>
+        <link type="image/jpeg" href="https://x.example/c.jpg" rel="http://opds-spec.org/image"/></entry><entry><title>More books</title><link type="application/atom+xml" href="https://x.example/next" rel="subsection"/></entry></feed>`, 'X');
+    assert.deepEqual([brief(opds), opds.directUrl, opds.pageUrl, opds.coverUrl, none], ['Un año | Example, Ann; Bo Sample | 1905 | epub | es', 'https://x.example/f?id=1&f=epub', 'https://x.example/book', 'https://x.example/c.jpg', undefined]);
+
+    // Liber Liber: books and recordings are told apart, a writer's own page is neither.
+    const fact = (k, v) => `<div class="ll_metadati_etichetta">${k}:</div><div class="ll_metadati_dato">${v}</div>`, page = (content, link = 'https://liberliber.it/x/') => ({ title: { rendered: 't' }, link, content: { rendered: content } });
+    const it = [page(`<a href="https://liberliber.it/opere/download/?op=7&type=opera_url_epub">` + fact('titolo', 'Un anno') + fact('autore', '<a href="x">Anna Esempio (alias Momo)</a>') + fact('opera di riferimento', 'Un anno / Anna Esempio. - Livorno : Casa, 1941. - 54 p. ; 23 cm.')),
+        page(`<a href="https://liberliber.eu/1.mp3">1</a><a href="https://liberliber.eu/2.mp3">2</a>` + fact('titolo', 'Un anno [audiolibro]') + fact('autore', 'Anna Esempio') + fact('artista', 'Esempio, Anna (ruolo: Autore del testo)<br />Voci, Carla (ruolo: Voce)')), page('Anna Esempio nacque un anno')];
+    const [ita, ...rest] = parseLiber(it, 'un anno', 'ebooks'), [heard] = parseLiber(it, 'un anno', 'audiobooks');
+    assert.deepEqual([brief(ita), ita.pages, rest.length, heard.title, heard.narrator, heard.tracks, heard.directUrl], ['Un anno | Anna Esempio | 1941 | epub | it', '54', 0, 'Un anno', 'Carla Voci', 2, undefined]);
+
+    const post = (title, content, x) => ({ title: { rendered: title }, link: 'https://x.example/p', content: { rendered: content }, ...x });
+    const pt = parseAdamastor([post('Um Ano &#8212; Ana Exemplo', '<img width="1" src="https://projectoadamastor.org/c.jpg"><p>Título: Um Ano</p><p>Autor: Ana Exemplo<br>Data Original de Publicação: 1887</p><a href="https://projectoadamastor.org/download/um-ano-mobi/?wpdmdl=2">MOBI</a><a href="https://projectoadamastor.org/download/um-ano/?wpdmdl=1">EPUB</a>'), post('Um ano de notícias', 'nada')], 'um ano');
+    assert.deepEqual([pt.map(brief), pt[0].directUrl.slice(-9)], [['Um Ano | Ana Exemplo | 1887 | epub | pt'], '?wpdmdl=1']);
+
+    // Litteraturbanken: a volume of the collected works says so in its series; a part's file is the whole volume's.
+    const who = { full_name: 'Anna Exempel', authorid: 'ExempelA' }, sv = parseLittbank({ data: [{ title: 'Samlade Verk. Nationalupplaga. 23. Ett år', titlepath: 'EttÅr', main_author: who, authors: [who, { full_name: 'Red', type: 'editor' }], export: [{ type: 'epub', size: 9 }], imprintyear: '1982', language: 'swe' }, { title: 'Del', titlepath: 'Helt/Del', work_titleid: 'Helt', main_author: who, export: [{ type: 'epub', size: 9 }] }, { title: 'Bara text', titlepath: 'B', main_author: who, export: [{ type: 'txt' }] }] });
+    assert.deepEqual(sv.map(r => [r.title, r.author, r.series, r.filesize, r.directUrl.split('/').pop()]), [['Ett år', 'Anna Exempel', 'Samlade Verk. Nationalupplaga 23', 9, 'ExempelA_Ett%C3%85r.epub'], ['Del', 'Anna Exempel', undefined, 9, 'ExempelA_Helt.epub']]);
+
+    // Thoth: a file, not a page about one; the slow copy only when there is no other; the main writers, not every one.
+    const at = (type, ...urls) => ({ publicationType: type, locations: urls.map(fullTextUrl => ({ fullTextUrl })) }), oapen = 'https://library.oapen.org/bitstream/1.pdf?sequence=1';
+    const work = (fullTitle, publications, contributions = [{ fullName: 'Ann  Example', contributionType: 'AUTHOR' }]) => ({ fullTitle, publicationDate: '2015-04-20', pageCount: 156, coverUrl: 'https://x.example/c.jpg', landingPage: 'https://x.example/', languages: [{ languageCode: 'ENG' }], contributions, publications });
+    const th = parseThoth([work('A Year', [{ ...at('EPUB', 'https://x.example/sold.epub'), prices: [{ unitPrice: 9 }] }, at('PDF', oapen, null, 'https://x.example/catalog/view/3/5/8')]), work('A Year Later', [at('PDF', oapen)], [{ fullName: 'Many One', contributionType: 'EDITOR' }, { fullName: 'Bo Sample', contributionType: 'EDITOR', mainContribution: true }]), work('A Year Sold', [at('PDF', 'https://shop.example/buy')])], 'year');
+    assert.deepEqual(th.map(r => [brief(r), r.pages, r.directUrl]), [['A Year | Ann Example | 2015 | pdf | ENG', '156', 'https://x.example/catalog/download/3/5/8'], ['A Year Later | Bo Sample | 2015 | pdf | ENG', '156', oapen]]);
+
+    const kids = parseStorynory([post('The Quiet Fox', 'x [https://traffic.libsyn.com/blogrelations/fox.mp3] y', { date: '2026-02-16T10:00:00', _embedded: { 'wp:featuredmedia': [{ source_url: 'https://x.example/f.jpg' }] } }), post('Fox news', 'nothing to hear')], 'fox');
+    assert.deepEqual([kids.map(brief), kids[0].coverUrl], [['The Quiet Fox | Storynory | 2026 | mp3 | en'], 'https://x.example/f.jpg']);
+    const told = (title, n) => post(title, `https://traffic.libsyn.com/x/${n}.mp3`, { date: '2013-01-01' });
+    const serial = parseStorynory([told('Fox Tales, Chapter 3: Home', 3), told('Fox Tales, Chapter 1: Out', 1), told('Fox Tales Chapter 2', 2), told('The Fox Song', 9), told('Lost Fox Part Two', 5)], 'fox');
+    assert.deepEqual(serial.map(r => [r.title, r.tracks, !!r.directUrl, (r.pieces || []).map(p => p.mirrors[0].slice(-5))]), [['Fox Tales', 3, false, ['1.mp3', '2.mp3', '3.mp3']], ['The Fox Song', undefined, true, []], ['Lost Fox Part Two', undefined, true, []]], 'a serial with a part missing stays in parts');
+    console.log('open libraries: ok');
+}
+
+{   // Results are kept long after a search, the pages they were read from are not.
+    const { SOURCES } = await import('../src/sources.js'), v8 = await import('node:v8'), vm = await import('node:vm');
+    v8.setFlagsFromString('--expose-gc'); const gc = vm.runInNewContext('gc'), used = () => { gc(); return process.memoryUsage().heapUsed / 1e6; };
+    SOURCES.push({ id: 'made-up', source: 'Made Up', kinds: ['ebooks'], search: async q => { const page = (q + ' <b>A Quiet Year in the Garden</b> ').repeat(60000); return [{ title: page.slice(-31, -5), author: '', source: 'Made Up', downloadUrl: 'https://example.org/' + q }]; } });
+    const before = used();
+    for (let i = 0; i < 20; i++) { const r = await worker.fetch(new Request(`http://x/search/all?mode=ebooks&sources=made-up&q=garden${i}`)); assert.equal((await r.json()).results[0].title, 'A Quiet Year in the Garden'); }
+    const kept = used() - before;
+    assert.ok(kept < 15, `20 pages of 3 MB leave ${kept.toFixed(0)} MB behind`);
+    SOURCES.pop();
+    console.log('pages are let go: ok');
+}
+
+{   // What a library lists, and where its site sends a request on to, never reaches this network. No answer fills the memory.
+    const { registerResult, resolveOne, strip } = await import('../src/sources.js'), zlib = await import('node:zlib');
+    const hits = [], site = http.createServer((q, r) => {
+        hits.push(q.method + ' ' + q.url);
+        if (q.url === '/sent-on') { r.writeHead(302, { Location: `http://127.0.0.1:${site.address().port}/router` }); return r.end(); }
+        if (q.url === '/huge') { r.writeHead(200, { 'Content-Encoding': 'gzip' }); return r.end(zlib.gzipSync(Buffer.alloc(31e6))); }
+        r.end('{"fine":"é"}');
+    });
+    await new Promise(ok => site.listen(0, '127.0.0.1', ok));
+    const at = `http://127.0.0.1:${site.address().port}`;
+    for (const r of [{ source: 'Thoth', directUrl: at + '/router' }, { source: 'Lit2Go', pageUrl: at + '/router' }]) { registerResult(Object.assign(r, { title: 'A', author: 'B' })); await resolveOne(r.id); assert.match(r.id, /^[a-f0-9]{16}$/, 'an id nobody can guess'); }
+    await assert.rejects(get(at + '/sent-on'), /private network/);
+    assert.deepEqual(hits, ['GET /sent-on'], 'nothing else was asked');
+    assert.equal((await get(at + '/sent-on', 7000, {}, { redirect: 'manual' })).status, 302, 'who wants to see the redirect does');
+    assert.deepEqual(await (await get(at + '/')).json(), { fine: 'é' });
+    await assert.rejects((await get(at + '/huge')).text(), /Too big/);
+    site.close(); site.closeAllConnections();
+    const t = Date.now(); strip('<'.repeat(200000)); assert.ok(Date.now() - t < 1000, 'a title made of "<" holds nothing up');
+    assert.equal(strip('2 < 3 <b class="x">bold</b>'), '2 < 3 bold');
+    console.log('scraped addresses, sizes, slow text: ok');
 }

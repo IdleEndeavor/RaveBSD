@@ -5,7 +5,7 @@ Three stylesheets, loaded in this order by `index.html`. No preprocessor; plain 
 | File | What it holds |
 | --- | --- |
 | `fonts.css` | `@font-face` rules for Bricolage Grotesque (UI), Instrument Serif (the italic accents in headings) and DM Mono (sizes, paths, chips). The files are in `../fonts/`. |
-| `app.css` | Design tokens on `:root` (colours, glows, easing), then the shared components: top nav, phone tab bar, type (`.h-hero`, `.h-sec`, `.label`, `.lede`, `.serif`), buttons (`.btn` with `.yellow`, `.dark`, `.outline`, `.pink`, `.cyan`, `.danger`, sizes `.xs` `.sm` `.lg`), segmented controls (`.seg`), switches, inputs (`.input`), cards and setting rows (`.card`, `.row`), pills and chips, menus, toast, banners, progress stripes, logo lockups, phone overrides, and private-detail blur (`.priv`). |
+| `app.css` | Design tokens on `:root` (colours, glows, easing), then the shared components: top nav, phone tab bar, type (`.h-hero`, `.h-sec`, `.label`, `.lede`, `.serif`), buttons (`.btn` with `.yellow`, `.purple` (saving to a device), `.dark`, `.outline`, `.pink`, `.cyan`, `.danger`, sizes `.xs` `.sm` `.lg`), segmented controls (`.seg`), switches, inputs (`.input`), cards and setting rows (`.card`, `.row`), pills and chips, menus, toast, banners, progress stripes, logo lockups, phone overrides, and private-detail blur (`.priv`). |
 | `pages.css` | One block per page: Discover, Results (shelf of spines, cassettes, the pulled-out book, result card, list view, phone results), Shelf and Stats, Settings and the admin panel, Verify view, Setup and sign-in. |
 
 ## Conventions

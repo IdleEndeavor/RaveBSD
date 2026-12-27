@@ -5,9 +5,6 @@ Self-hostable feature-rich instance of [RaveBookSearch](https://ravebooksearch.c
 Search many free book and audiobook sources at once, from your own machine. RaveBSD merges the results into one ranked list and finds direct download links for you. From 2.0 it also downloads books to your server, names and shelves them for you, and saves copies to any of your devices.
 
 > RaveBookSearch has been sunset , RaveBSD will be the only way to access its features moving forward. It was a good run, but the website has gotten too popular for its own good. I didn't want to completely shut it down though, so this was the next best way to keep it alive and improve on the features in ways that were previously restricted.
-
-> **2.0 is a breaking update.** If you run 1.x, read [Upgrading from 1.x](#upgrading-from-1x) before you update. Updating the image alone is not enough.
-
 ## Screenshots
 
 Click any screenshot to see it full size.
@@ -37,20 +34,30 @@ Click any screenshot to see it full size.
 | LibGen | Tries another mirror when one is down or overloaded |
 | Anna's Archive | May ask for a one-time human check, which you complete yourself in the admin panel under Libraries |
 | WeLib | Asks for a one-time human check, which you complete yourself in the admin panel under Libraries. Its free downloads can start after a wait of about half a minute, which happens on the server, and it allows only a few before it asks for an account |
-| Randombook | A LibGen front end with its own copies of the files, so it often works when LibGen itself does not |
+| Randombook | A LibGen front end with its own copies of the files, so it often works when LibGen itself does not. Covers and details come from LibGen's record of the same file |
 | Z-Library | Works without an account. Adding your login makes it faster and gives direct downloads within your daily limit |
 | Internet Archive | Lending-library items are left out |
 | Project Gutenberg | |
 | Standard Ebooks | Carefully produced public-domain EPUBs, in English |
-| Libronera | Spanish eBooks. Search only: downloads need a password the site shows on each book's page, so results open that page |
+| Faded Page | Books in the public domain in Canada. Searches titles |
+| Planet eBook | About 80 classics |
+| Global Grey | About 700 classics, with an emphasis on religion, myth and philosophy |
+| Project Gutenberg Australia | Books in the public domain in Australia, George Orwell's among them. Some only as plain text |
+| Thoth | Open-access academic books from many publishers |
+| Libronera | Spanish eBooks as EPUB, from the file hosts it links. RaveBSD fills in the password the site prints on each book's page |
 | Ebookelo | Mostly Spanish eBooks, as magnet links sent to qBittorrent or copied |
 | Lectulandia | Spanish eBooks as EPUB, downloaded through antupload.com |
+| textos.info | Public-domain eBooks in Spanish |
+| Wolne Lektury | Polish classics |
+| Liber Liber | Italian classics, as EPUB or PDF |
+| Projecto Adamastor | Public-domain eBooks in Portuguese |
+| Litteraturbanken | Swedish literature |
 | Wikisource | English Wikisource's public-domain texts, made into an EPUB when you download one |
 | OpenStax | |
 | LibreTexts | |
 | Memory of the World | |
 | RoyalLib | Russian-language library. Refuses connections from some countries |
-| Mobilism | Needs a free account |
+| Mobilism | Needs a free account. Without one, a title can be looked up by how it starts (choose Logged out on its card under Libraries; about half a minute) |
 
 **Audiobooks**
 
@@ -58,10 +65,13 @@ Click any screenshot to see it full size.
 | --- | --- |
 | AudiobookBay | Magnet links, sent to qBittorrent or copied, with an optional .torrent download |
 | LibriVox | Whole recordings, with running time and readers |
-| AudiobooksBee | Links to the file host |
+| Lit2Go | About 200 classics, saved chapter by chapter as one book |
+| Wolne Lektury | Polish classics, whole recordings with running time and readers |
+| Liber Liber | Italian classics, saved chapter by chapter as one book |
+| Storynory | Stories for children, in English. The chapters of a long one are saved as one book |
+| AudiobooksBee | Links to the file host. Each file is looked up there first, and books whose file was removed are not listed |
 | Internet Archive | Whole books, every track in one download, with running time |
-| LibGen | Only the audio files it happens to hold |
-| Mobilism | Needs a free account |
+| Mobilism | Needs a free account. Without one, a title can be looked up by how it starts (choose Logged out on its card under Libraries; about half a minute) |
 
 The results page also has link pills for many more sites that can only be opened in your browser. Add, remove or reset them in the admin panel under Libraries.
 
@@ -108,7 +118,9 @@ volumes:
 
 **RaveBSD stops at start with "settings.json cannot be read":** the file in your data folder is there but cannot be opened, most often because it belongs to another user after a move (check `PUID` and `PGID` in `.env`). RaveBSD stops rather than start empty and offer first-run setup again. A damaged file is replaced by the copy kept beside it (`settings.json.bak`) on its own, and the damaged one is kept as `settings.json.corrupt-<time>`.
 
-**A library keeps asking for proof that you are a person:** that is the library's bot check, and RaveBSD can't/never solves it for you. Pass it once in the admin panel, under Libraries (WeLib's is in the list under Manage libraries), and every search on the server uses that pass until the site lets it expire: Z-Library's lasts only minutes, Anna's Archive's much longer. Checks come back more often when the server shares its address with many others (a VPN, Cloudflare WARP). On a public instance, the admin panel can also let visitors pass the check (under Access): they only ever see the check itself.
+**A download says "Needs you":** the site behind it wants proof that you are a person. An admin presses "Pass the check" on the Shelf and passes it, and the download carries on. It waits 15 minutes.
+
+**A library keeps asking for proof that you are a person:** that is the library's bot check, and RaveBSD can't/never solves it for you. Pass it once in the admin panel, under Libraries, and every search on the server uses that pass until the site lets it expire: Z-Library's lasts only minutes, Anna's Archive's much longer. Checks come back more often when the server shares its address with many others (a VPN, Cloudflare WARP). On a public instance, the admin panel can also let visitors pass the check (under Access): they only ever see the check itself.
 
 ## Update
 
@@ -180,10 +192,16 @@ Everything RaveBSD saves is in the `data/` folder next to `compose.yaml`, and yo
 | `shelf.json` | The list of books on your shelf |
 | `stats.json` | Download counts per day |
 | `browser-profile/` | The background browser's saved state, including a passed Anna's Archive check |
+| `ublock/` | [uBlock Origin Lite](https://github.com/uBlockOrigin/uBOL-home) (GPL-3.0), which blocks adverts in the background browser. Made again by itself if deleted |
+| `models/` | The optional AI's model (533 MB or 1.3 GB), only after you switch it on |
+| `times.json` | How long each library's last answers took, so a search waits for each just long enough |
+| `sites.json` | Which button led to the file on each site, so the next download there is quicker |
 | `*.bak` | The previous copy of each file above, used if a file is ever damaged. `settings.json.bak` holds your logins too |
 
-- Nothing is sent anywhere except to the sources you search and the sites your downloads come from. The only other requests are to [SLUM](https://open-slum.org) every 30 minutes for mirror status (switch it off under Libraries), to a public torrent cache (itorrents.org) when you press Torrent file on an audiobook, to GitHub when you press Check now (for updates) and to Project Gutenberg when you press Check connection, both in the admin panel under System. Outside Docker, the background browser is also downloaded once from Playwright when you install. None of them carry your searches.
-- Searches themselves are never saved, and they are not written to the logs. Recent results stay in memory for 10 minutes to speed up repeat searches and are gone after a restart.
+- For results without a file link, RaveBSD opens the source's page in its background browser, waits out timers and presses the download button. It also opens the file hosts that page links to. It never signs in or pays there. Some sites do not allow automated downloads, and an account used that way can be closed: whether to use it is up to you. Switch it off in the admin panel under Libraries (Download from source pages).
+- The optional AI (off until you switch it on) helps to tell which button downloads the file and which part of an unclear title is the author; with it on, results it helped with, or whose details were tidied automatically by rules, say "(AI)"; hover to see which. It runs on your server and sends nothing out; its model comes from Hugging Face once. There are two sizes, picked based off your machine automatically or by you (admin panel, AI): they need about 1 or 2 GB of free memory while they work.
+- Nothing is sent anywhere except to the sources you search and the sites your downloads come from. The only other requests are to [SLUM](https://open-slum.org) every 30 minutes for mirror status (switch it off under Libraries), to a public torrent cache (itorrents.org) when you press Torrent file on an audiobook, to GitHub when you press Check now (for updates) and to Project Gutenberg when you press Check connection, both in the admin panel under System. With Gluetun switched on, a connection to Cloudflare's or Quad9's DNS service is opened and closed once a minute, through the tunnel, to see that it works. Outside Docker, the background browser is also downloaded once from Playwright when you install. None of them carry your searches.
+- Searches themselves are never saved, and they are not written to the logs. Recent results stay in memory for 10 minutes to speed up repeat searches. So that an open results page still works after a restart, the books it lists (not the words searched for) are written to `data/results.json` as the server stops, and that file is deleted as it starts again.
 - Stats can be switched off in the admin panel under Privacy and backup ("Keep stats"). Switching them off also deletes what was counted.
 
 ## Backup and restore
@@ -214,6 +232,7 @@ Thanks to [@JahniCodes](https://github.com/JahniCodes) for keeping the phone tab
 
 - Integration as a source for locally hosted instances of 4get search and SearXNG
 - Integration as a plugin for Calibre
+- AppImage variant for use as a desktop app
 
 ## Donations (Thank YOU!)
 <a href="https://www.buymeacoffee.com/parsleyafterglow" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/default-orange.png" alt="Buy Me A Coffee" height="41" width="174"></a>

@@ -4,11 +4,11 @@ import { $, esc, isPhone, trapTab } from './ui.js';
 
 const post = (path, body) => fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}), credentials: 'same-origin' });
 
-export const CHECK_NAMES = { annas: "Anna's Archive", zlibrary: 'Z-Library', welib: 'WeLib' };
+export const CHECK_NAMES = { annas: "Anna's Archive", zlibrary: 'Z-Library', welib: 'WeLib', mobilism: 'Mobilism' };
 // limited: for anyone but an admin, who only ever sees the check itself (the server enforces it too).
-export function openVerify(onDone, site = 'annas', { limited = false } = {}) {
-    const name = CHECK_NAMES[site];
-    let running = true, pending = null, full = false;
+// site: a library, or "job:<id>" for the page a download is waiting on (name says which site that is).
+export function openVerify(onDone, site = 'annas', { limited = false, name = CHECK_NAMES[site] } = {}) {
+    let running = true, pending = null, full = false, held = false, asking = false;
     // Where the picture sits on the server's page (it is usually zoomed in on the check).
     let area = { x: 0, y: 0, width: 1, height: 1 };
     const back = document.activeElement;
@@ -16,13 +16,21 @@ export function openVerify(onDone, site = 'annas', { limited = false } = {}) {
     ov.className = 'verify';
     ov.innerHTML = `<div class="verify-box" role="dialog" aria-modal="true" aria-label="${name} check">
         <div class="verify-h"><b>${name} check</b><span class="btnrow" style="gap:8px"><button type="button" class="btn outline xs" id="v-reload">Reload</button>${limited ? '' : '<button type="button" class="btn outline xs" id="v-full" aria-pressed="false">Whole page</button>'}<button type="button" class="btn outline xs" id="v-close">Close</button></span></div>
-        <p class="desc" style="margin:0">This is the browser running on your RaveBSD server, zoomed in on the check. Tap the box. If it asks for more, tap the text field in the picture, type the characters below and press Verify in the picture. It closes by itself once you are through, and the pass is remembered.</p>
-        <div class="v-stage"><img id="v-frame" alt="The server's browser" tabindex="0"></div>
+        <p class="desc" style="margin:0">This is the browser running on your RaveBSD server, zoomed in on the check. Tap the box. If it asks for more, do it in the picture: tap, drag pieces with a finger or the mouse, or tap the text field, type the characters below and press Verify. It closes by itself once you are through, and the pass is remembered.</p>
+        <div class="v-stage"><img id="v-frame" alt="The server's browser" tabindex="0" draggable="false"></div>
         <form id="v-type" class="btnrow" style="flex-wrap:nowrap"><input class="input" id="v-text" placeholder="Type the characters here" aria-label="Text to type into the check" autocomplete="off"><button type="submit" class="btn yellow sm">Send</button></form>
         <p class="inline-msg" id="v-status" aria-live="polite">Starting the browser…</p></div>`;
     document.body.appendChild(ov);
     const frame = $('#v-frame', ov), status = $('#v-status', ov);
-    const send = ev => post('/browser/input', ev);
+    // One request at a time, with all that happened meanwhile in it: a press, its moves and its release arrive in order.
+    const queue = []; let sending = false;
+    const send = async ev => {
+        queue.push(ev);
+        if (sending) return;
+        sending = true;
+        while (queue.length) await post('/browser/input', queue.splice(0, 100)).catch(() => {});
+        sending = false;
+    };
     const close = solved => { running = false; clearTimeout(pending); ov.remove(); if (back) back.focus(); onDone && onDone(!!solved); };
     const finish = async () => {
         running = false;
@@ -30,8 +38,11 @@ export function openVerify(onDone, site = 'annas', { limited = false } = {}) {
         const r = await post('/browser/verify', { action: 'stop' }).then(x => x.json()).catch(() => ({}));
         if (r.solved) close(true); else status.textContent = 'The check has not been passed yet. Close this and try again.';
     };
+    // While something is held, pictures come quickly, so a piece is seen moving.
+    const next = ms => { clearTimeout(pending); pending = setTimeout(tick, held ? 80 : ms); };
     const tick = async () => {
-        if (!running) return;
+        if (!running || asking) return;
+        asking = true;
         try {
             const r = await fetch('/browser/frame?t=' + Date.now() + (full ? '&full=1' : ''), { credentials: 'same-origin' });
             if (!r.ok) throw new Error('closed');
@@ -40,7 +51,7 @@ export function openVerify(onDone, site = 'annas', { limited = false } = {}) {
             if (r.status === 204) {
                 if (state === 'solved') { status.textContent = 'Check passed.'; return finish(); }
                 status.textContent = 'Loading…';
-                pending = setTimeout(tick, 700);
+                next(700);
                 return;
             }
             const a = (r.headers.get('X-Area') || '').split(',').map(Number);
@@ -56,14 +67,24 @@ export function openVerify(onDone, site = 'annas', { limited = false } = {}) {
             if (old.startsWith('blob:')) URL.revokeObjectURL(old);
             if (state === 'solved') { status.textContent = 'Check passed.'; return finish(); }
             status.textContent = state === 'captcha' ? 'Waiting for you to pass the check.' : 'Loading…';
-            pending = setTimeout(tick, 700);
-        } catch (e) { pending = setTimeout(tick, 1500); }
+            next(700);
+        } catch (e) { next(1500); } finally { asking = false; }
     };
-    const at = e => { const r = frame.getBoundingClientRect(); return { x: area.x + (e.clientX - r.left) / r.width * area.width, y: area.y + (e.clientY - r.top) / r.height * area.height }; };
-    frame.addEventListener('click', e => { send({ type: 'click', ...at(e) }); frame.focus(); });
+    // A finger that slides off the picture stays at its edge.
+    const part = (v, from, size) => Math.max(0, Math.min(1, (v - from) / size));
+    const at = e => { const r = frame.getBoundingClientRect(); return { x: area.x + part(e.clientX, r.left, r.width) * area.width, y: area.y + part(e.clientY, r.top, r.height) * area.height }; };
+    frame.addEventListener('pointerdown', e => {
+        if (held || !e.isPrimary || e.button) return;
+        held = true; frame.setPointerCapture(e.pointerId); frame.focus({ preventScroll: true });
+        send({ type: 'down', ...at(e) }); next();
+    });
+    const letGo = e => { if (held && e.isPrimary) { held = false; send({ type: 'up', ...at(e) }); } };
+    for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) frame.addEventListener(t, letGo);
+    // The browser's own picture drag and long-press menu would take the pointer away.
+    for (const t of ['dragstart', 'contextmenu']) frame.addEventListener(t, e => e.preventDefault());
     // The person's own pointer movement goes along too; some checks look for it.
     let lastMove = 0;
-    frame.addEventListener('pointermove', e => { const now = Date.now(); if (now - lastMove > 120) { lastMove = now; send({ type: 'move', ...at(e) }); } });
+    frame.addEventListener('pointermove', e => { const now = Date.now(); if (now - lastMove > (held ? 25 : 120)) { lastMove = now; send({ type: 'move', ...at(e) }); } });
     frame.addEventListener('wheel', e => { e.preventDefault(); send({ type: 'scroll', dy: e.deltaY }); }, { passive: false });
     frame.addEventListener('keydown', e => {
         if (e.ctrlKey || e.metaKey || e.altKey || e.key === 'Tab') return;
@@ -80,7 +101,13 @@ export function openVerify(onDone, site = 'annas', { limited = false } = {}) {
         if (!r.ok) await post('/browser/verify', { action: 'start', site, phone: isPhone() }).catch(() => {});
         if (!running) { running = true; tick(); }
     });
-    $('#v-close', ov).addEventListener('click', () => { post('/browser/verify', { action: 'stop' }).catch(() => {}); close(false); });
+    // Closed by hand: gone at once, and whether the check was passed after all comes a moment later.
+    $('#v-close', ov).addEventListener('click', () => {
+        const tell = onDone;
+        onDone = null;
+        close();
+        post('/browser/verify', { action: 'stop' }).then(x => x.json()).catch(() => ({})).then(r => tell && tell(!!r.solved));
+    });
     $('#v-close', ov).focus();
     ov.addEventListener('keydown', e => { if (e.key === 'Escape' && !e.defaultPrevented) $('#v-close', ov).click(); trapTab(e, ov); });
     post('/browser/verify', { action: 'start', site, phone: isPhone() }).then(r => r.json()).then(r => {

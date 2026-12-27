@@ -10,8 +10,13 @@ Plain Node scripts using `node:assert`. No test framework, no network (the acces
 | `slum.test.mjs` | Reading SLUM's status page and ordering mirrors by it (`src/slum.js`). |
 | `netguard.test.mjs` | Private, loopback, link-local, carrier-grade NAT and IPv6 forms are refused; public addresses pass; `readCapped` stops reading a body at its limit (`src/netguard.js`). |
 | `zip.test.mjs` | A folder zipped by `zipFolder` unpacks with `extractZip`, and an entry naming a path outside the folder is skipped (`src/zip.js`). |
-| `persist.test.mjs` | Saved files (`src/config.js`): a damaged `settings.json` comes back from its `.bak`, one that cannot be read stops the server untouched, a damaged shelf list is set aside. |
+| `persist.test.mjs` | Saved files (`src/config.js`): a damaged `settings.json` comes back from its `.bak`, one that cannot be read stops the server untouched, a damaged shelf list is set aside. Results of an open page survive a restart (`putAwayResults` in `src/sources.js`). |
 | `torrents.test.mjs` | Torrents across a restart, against a stand-in qBittorrent on a local port: jobs left queued or being filed carry on, a torrent qBittorrent already has is not added twice, watcher rounds never overlap. |
+| `links.test.mjs` | Files, buttons, timers, titles and authors read from invented pages (`src/links.js`); Mobilism's member search and the guest title lookup against an invented forum (`src/sources.js`). |
+| `tidy.test.mjs` | Author names, titles and series as the libraries really write them (`src/tidy.js`). |
+| `ai.test.mjs` | The model wrapper against a fake engine: good and bad answers, a crash, a timeout (`src/ai.js`). |
+| `agent.test.mjs` | Downloads through an invented file host in the real browser: a timer, an advert pop-up, a fake button, a check for people, a dead mirror (`src/agent.js`). Skipped without the browser. |
+| `checks.test.mjs` | A made-up Z-Library with a bot check on its pages, its API or both, a refused login, and none answering: who is called and what passing the check changes. Skipped without the browser. |
 | `access.test.mjs` | The three access modes end to end: who may reach which route, sign-in and its limits, visitors' own shelves, shared copies, quotas and expiry, allowances, live events ending when a session changes, visitors passing a library's bot check, downloads never sharing a file, files left behind by an earlier try. |
 
 ## How the tests are written

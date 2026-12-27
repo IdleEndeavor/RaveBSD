@@ -28,7 +28,6 @@ const cookieOf = (req, name) => (String(req.headers.cookie || '').match(new RegE
 export const hasAdmin = () => users().some(u => u.role === 'admin');
 // Private mode with no account is open; every other case asks someone to sign in for admin work.
 export const passwordOn = () => hasAdmin();
-export const listUsers = () => users().map(({ id, username, role, changedAt, created }) => ({ id, username, role, changedAt, created }));
 const findName = name => users().find(u => u.username.toLowerCase() === String(name || '').trim().toLowerCase());
 
 function hashInto(u, password) {
@@ -67,9 +66,16 @@ export function signOutEverywhere() {
 }
 
 // Private mode's single login: replaces any admin with this one ("Ask for a password" in the admin panel).
-export function setPassword(username, password) {
-    const admin = users().find(u => u.role === 'admin');
-    if (admin) { if (username) admin.username = String(username).trim().slice(0, 60) || admin.username; return setUserPassword(admin.id, password); }
+// me: the admin who asks, when there is more than one (after friends and family mode).
+export function setPassword(username, password, me) {
+    const admin = users().find(u => u.role === 'admin' && (!me || u.id === me.id));
+    if (admin) {
+        const name = String(username || '').trim().slice(0, 60) || admin.username, other = findName(name);
+        if (other && other !== admin) throw new Error('That username is taken');
+        setUserPassword(admin.id, password); // first: a password it refuses changes nothing
+        admin.username = name; saveSettings();
+        return admin;
+    }
     return addUser(username || 'admin', password, 'admin');
 }
 // Admin accounts only: user accounts from friends and family mode wait for it to come back.
@@ -150,6 +156,23 @@ export function revokeApiKey(id) {
     saveSettings();
 }
 
+// The accounts, keys and signing secret from a backup. Anything of another shape is left out: saved as it is, it
+// would fail every request from then on, sign-in included. A list with nothing usable in it changes nothing: taken as
+// empty, it would switch the password off. (One that is empty comes from a server without a password.)
+export function restoreSecrets(b) {
+    const list = (v, ...keys) => {
+        if (!Array.isArray(v)) return null;
+        const ok = v.filter(x => x && keys.every(k => typeof x[k] === 'string' && x[k]));
+        return v.length && !ok.length ? null : ok;
+    };
+    const sec = settings.secrets;
+    // Nor one that lost an account and has no admin: that would switch the password off too.
+    const users = list(b.users, 'id', 'username', 'role', 'salt', 'hash');
+    if (users && (users.length === b.users.length || users.some(u => u.role === 'admin'))) sec.users = users;
+    sec.apiKeys = list(b.apiKeys, 'id', 'hash') || sec.apiKeys;
+    if (typeof b.sessionSecret === 'string' && b.sessionSecret.length >= 32) sec.sessionSecret = b.sessionSecret;
+}
+
 // Small brake on password guessing: 10 wrong tries per address and name per 10 minutes, and `max` per key
 // for other keys (server.js also counts 30 per address, whatever the name, so new names do not get around it).
 const tries = new Map();
@@ -164,3 +187,5 @@ export function noteFailedLogin(ip) {
     if (!t || t.until < now) tries.set(ip, { n: 1, until: now + 10 * 60e3 });
     else t.n++;
 }
+// Tries are counted as wrong before the password is checked; one that was right is taken off again.
+export function loginWorked(key) { const t = tries.get(key); if (t) t.n--; }

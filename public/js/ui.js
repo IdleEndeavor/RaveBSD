@@ -26,13 +26,14 @@ let publicMode = false, viewerIsAdmin = true;
 export function setPublicMode(on, admin = true) { publicMode = !!on; viewerIsAdmin = !!admin; applyPrivate(); }
 export function applyPrivate() { document.documentElement.toggleAttribute('data-show-private', prefs.showPrivate && !publicMode); }
 export const priv = html => (publicMode && !viewerIsAdmin ? `<span class="priv locked">${html}</span>` : `<span class="priv" tabindex="0" title="Hidden. Click to show.">${html}</span>`);
-// A path with only its folders hidden; the file name stays readable.
+// A path with only the way to the shelf hidden. inside: the place in it ("Jane Austen/Emma.epub"), which stays readable;
+// for a file outside the shelf's folder, only its name does.
 // Non-admins only ever get paths inside the shelf, which give nothing away, so only admins' paths are blurred.
 // A trailing "/" (an audiobook's folder) does not count as the split, so the folder's own name stays readable.
-export const privPath = p => {
-    p = String(p || '');
+export const privPath = (p, inside = '') => {
+    p = String(p || ''); inside = String(inside || '').replace(/\/$/, '');
     if (!viewerIsAdmin || !p.startsWith('/')) return esc(p);
-    const i = p.replace(/\/$/, '').lastIndexOf('/');
+    const bare = p.replace(/\/$/, ''), i = inside && bare.endsWith('/' + inside) ? bare.length - inside.length - 1 : bare.lastIndexOf('/');
     return i > 0 ? priv(esc(p.slice(0, i))) + esc(p.slice(i)) : esc(p);
 };
 const reveal = e => {
@@ -58,7 +59,7 @@ export async function api(path, { method, body, raw } = {}) {
         headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
         body: body !== undefined ? JSON.stringify(body) : undefined,
         credentials: 'same-origin',
-    });
+    }).catch(() => { throw new Error('RaveBSD is not answering'); });
     if (res.status === 401 && !path.startsWith('/api/login')) { location.reload(); throw new Error('Sign in first'); }
     if (raw) return res;
     const data = await res.json().catch(() => ({}));
@@ -91,6 +92,13 @@ export function ago(t) {
     if (s < 86400) return Math.round(s / 3600) + (s < 7200 ? ' hour ago' : ' hours ago');
     return Math.round(s / 86400) + ' days ago';
 }
+// What a download from a source's page is doing right now (jobs.js j.step).
+export function stepText(s) {
+    const part = s.of > 1 ? `Part ${s.n} of ${s.of} · ` : '', at = s.host ? ' ' + s.host : ' the page';
+    return part + ({ wait: `Waiting for the site's timer${s.wait ? ` (${s.wait} s)` : ''}`, press: 'Pressing the download button', think: 'Working out which button', look: 'Looking for the file on' + at, receive: 'Receiving the file', cloud: 'TorBox is fetching it first' }[s.what] || 'Opening' + at);
+}
+// The same in few words, for a button whose size stays put.
+export const stepShort = s => s.of > 1 ? `Part ${s.n} of ${s.of}` : { wait: s.wait ? `Starts in ${s.wait} s` : 'Waiting its turn', press: 'Starting…', think: 'Picking a button…', look: 'Finding the file…', receive: 'Receiving…', cloud: `TorBox · ${s.pct || 0}%` }[s.what] || 'Opening the page…';
 export const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many || one + 's');
 
 // ── Icons (24px viewBox strokes, currentColor) ───────────────────────────────
@@ -318,7 +326,7 @@ export function showMenu(btn, items) {
     el.className = 'menu';
     el.setAttribute('role', 'menu');
     el.innerHTML = items.map((it, i) => `<button type="button" role="menuitem" data-i="${i}" class="${it.danger ? 'danger' : ''}">${esc(it.label)}</button>`).join('');
-    el.addEventListener('click', e => { const b = e.target.closest('[data-i]'); if (!b) return; closeMenu(); items[+b.dataset.i].run(); });
+    el.addEventListener('click', e => { const b = e.target.closest('[data-i]'); if (!b) return; closeMenu(); btn.focus({ preventScroll: true }); (async () => items[+b.dataset.i].run())().catch(err => toast(err.message)); });
     el.addEventListener('keydown', e => {
         const all = $$('[role="menuitem"]', el), i = all.indexOf(document.activeElement);
         if (e.key === 'ArrowDown') { e.preventDefault(); all[(i + 1) % all.length].focus(); }
@@ -363,8 +371,10 @@ function syncKids(a, b) {
     next.forEach((n, i) => {
         const o = old[i];
         if (!o) return a.appendChild(n);
-        if (o.nodeName !== n.nodeName) return o.replaceWith(n);
+        // An image is swapped whole: given a new address it would show the old picture until the new one is in.
+        if (o.nodeName !== n.nodeName || (n.nodeName === 'IMG' && o.getAttribute('src') !== n.getAttribute('src'))) return o.replaceWith(n);
         if (n.nodeType !== 1) { if (o.data !== n.data) o.data = n.data; return; }
+        if (o.matches('.priv.shown') && n.matches('.priv')) n.classList.add('shown'); // clicked open to read: it stays open
         for (const at of [...o.attributes]) if (!n.hasAttribute(at.name)) o.removeAttribute(at.name);
         for (const at of n.attributes) if (o.getAttribute(at.name) !== at.value) o.setAttribute(at.name, at.value);
         syncKids(o, n);
@@ -376,6 +386,14 @@ function syncKids(a, b) {
 export const sw = (on, label, attrs = '') => `<button type="button" class="switch" role="switch" aria-checked="${on ? 'true' : 'false'}" aria-label="${esc(label)}" ${attrs}></button>`;
 export const segBtns = (opts, value, attrs = '') => opts.map(([v, label, ic]) => `<button type="button" role="radio" aria-checked="${v === value}" data-v="${esc(v)}" ${attrs}>${v === value && ic !== false ? icon('check', 16, 2.6) : ''}${esc(label)}</button>`).join('');
 export const chevron = (s = 16) => icon('chev', s, 2.6);
+export const PILL_COLOURS = ['#FFB4A2', '#8FD0FF', '#B7A4FF', '#5EEAB4', '#FFD54A', '#FF9FE8', '#FFC070', '#A8F0FF'];
+// What /api/folders says about the two shelf folders, in a line.
+export function folderLine(f, id, waiting = '') {
+    if (!f) return `<span class="desc" id="${id}"${waiting}>Checking the folders…</span>`;
+    const bad = ['ebookDir', 'audioDir'].filter(k => !f[k].writable);
+    if (bad.length) return `<span class="err" id="${id}">${bad.length > 1 ? 'The eBooks and audiobooks folders are' : bad[0] === 'ebookDir' ? 'The eBooks folder is' : 'The audiobooks folder is'} not writable. Check the volume in compose.yaml.</span>`;
+    return `<span class="ok" id="${id}">Both writable · ${size(Math.min(f.ebookDir.free, f.audioDir.free)) || '0 KB'} free</span>`;
+}
 
 // Keeps Tab and Shift+Tab inside an open dialog that is not a native <dialog> (those do it themselves), so
 // keyboard focus cannot wander off to the page behind it. Call from the dialog's keydown listener.

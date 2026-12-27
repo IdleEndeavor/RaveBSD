@@ -1,12 +1,12 @@
 // Settings: one page in sections, with a section index. Switches and choices save as soon as they change;
 // the forms for logins, qBittorrent and the VPN have their own Save buttons.
-import { $, $$, esc, api, icon, prefs, toast, sfx, copy, confirmBox, chevron, sw, segBtns, ago, size, plural, isPhone, anim, priv, patchHtml } from './ui.js';
-import { app, bus, refreshSettings, refreshStatus, drawNav, isAdmin, login } from './app.js';
-import { applyTemplate, TOKENS } from './rename.js';
+import { $, $$, esc, api, icon, prefs, toast, sfx, copy, confirmBox, chevron, sw, segBtns, ago, size, plural, isPhone, anim, priv, patchHtml, folderLine, PILL_COLOURS } from './ui.js';
+import { app, bus, refreshSession, refreshSettings, refreshStatus, drawNav, isAdmin, login } from './app.js';
+import { applyTemplate, trackPaths, safeSegment, tidyName, TOKENS, DEFAULT_TEMPLATES } from './rename.js';
 import { openVerify, CHECK_NAMES } from './verify.js';
 
 const SECTIONS = [
-    ['libraries', 'Libraries', '#FBF8FF'], ['access', 'Access', '#FFB4A2'], ['searching', 'Searching', '#FF9FE8'], ['saving', 'Saving to your devices', '#FFC070'],
+    ['libraries', 'Libraries', '#FBF8FF'], ['access', 'Access', '#FFB4A2'], ['searching', 'Searching', '#FF9FE8'], ['ai', 'AI', '#A8F0FF'], ['saving', 'Saving to your devices', '#FFC070'],
     ['storage', 'Storage', '#A6F7D8'], ['notifications', 'Notifications', '#FF8A65'], ['shelves', 'Shelves and names', '#FFD54A'], ['qbittorrent', 'qBittorrent', '#5EEAB4'],
     ['vpn', 'VPN tunnel', '#2EE6F6'], ['privacy', 'Privacy and backup', '#8FD0FF'], ['device', 'This browser', '#A8F0FF'], ['system', 'System', '#B7A4FF'],
 ];
@@ -14,9 +14,8 @@ const SECTIONS = [
 // everything that runs the server: libraries, accounts and API keys, folders, qBittorrent, the VPN, backups.
 let adminPage = false;
 const sections = () => SECTIONS.filter(([id]) => (id === 'device') !== adminPage);
-const STATE_TEXT = { ok: ['Answering', '#5EEAB4'], slow: ['Slow on the last search', '#FFD54A'], error: ['Failed on the last search', '#FF8A65'], needsHuman: ['Needs a human', '#FFD54A'], off: ['Switched off', '#C9C5F2'], guest: ['Working as a guest', '#5EEAB4'] };
+const STATE_TEXT = { ok: ['Answering', '#5EEAB4'], slow: ['Slow just now', '#C9C5F2'], error: ['Not answering, asked again by itself', '#C9C5F2'], needsHuman: ['Needs a human', '#FFD54A'], refused: ['Login failed', '#FF8A65'], off: ['Switched off', '#C9C5F2'], guest: ['Working as a guest', '#5EEAB4'] };
 const TOKEN_COLOURS = ['#8FD0FF', '#FFB4A2', '#B7A4FF', '#FFD54A', '#FF9FE8', '#5EEAB4', '#A8F0FF'];
-const PILL_COLOURS = ['#FFB4A2', '#8FD0FF', '#B7A4FF', '#5EEAB4', '#FFD54A', '#FF9FE8', '#FFC070', '#A8F0FF'];
 
 let root, S, libs, ui, onBus = [], tickTimer = null;
 const sv = () => app.settings;
@@ -39,11 +38,11 @@ export async function mount(el, { path } = {}) {
     root.addEventListener('change', onChange);
     root.addEventListener('input', onInput);
     root.addEventListener('focusin', e => { if (e.target.dataset.tpl) ui.tplFocus = e.target.dataset.tpl; });
-    if (adminPage) { checkFolders(); if (sv().qbit.enabled) testQbit(true); }
+    if (adminPage) { checkFolders(); if (sv().qbit.enabled) testQbit(true); watchAi(); }
     // Keeps "Checked 12 seconds ago" honest.
     tickTimer = setInterval(() => { const c = $('#vpn-checked'); if (c && app.status && app.status.vpn.checkedAt) c.textContent = 'Checked ' + ago(app.status.vpn.checkedAt); }, 5000);
 }
-export function unmount() { for (const [t, fn] of onBus) bus.removeEventListener(t, fn); onBus = []; clearInterval(tickTimer); }
+export function unmount() { for (const [t, fn] of onBus) bus.removeEventListener(t, fn); onBus = []; clearInterval(tickTimer); clearTimeout(aiTimer); }
 export function relayout() { draw(); }
 
 function draw() {
@@ -57,11 +56,10 @@ function draw() {
         <footer class="site"><div class="lockup" style="max-width:280px"><img class="a" src="/img/lockup-happy-reading.png" alt="Happy reading!"><img class="b" src="/img/lockup-book-search.png" alt="" aria-hidden="true"></div>
         <span>RaveBSD ${esc((app.status && app.status.version) || '')} · ${esc(location.host)}</span></footer>`;
 }
-// What the Settings badge counts, and where it lives on this page: a library card, the library list, or the VPN.
+// What the Settings badge counts, and where it lives on this page: the cards of the libraries that wait for someone, or the VPN.
 function attention() {
-    const s = app.status || {}, n = (s.needs || [])[0];
-    const cards = { annas: '.needcards .yellow', zlibrary: '[data-form="zlib"]', mobilism: '[data-form="mobilism"]' };
-    if (n) return { label: n.name, sel: cards[n.id] || '#libs-list', open: !cards[n.id] };
+    const s = app.status || {}, needs = s.needs || [];
+    if (needs.length) return { label: needs.map(n => n.name).join(', '), sel: needs.map(n => `[data-lib="${n.id}"]`).join() };
     return s.attention ? { label: 'VPN tunnel', sel: '#vpn' } : null;
 }
 function attnBar() {
@@ -70,10 +68,9 @@ function attnBar() {
 }
 function goAttention() {
     const a = attention(); if (!a) return;
-    if (a.open && !ui.libsOpen) { ui.libsOpen = true; drawSection('libraries'); }
-    const t = $(a.sel, root); if (!t) return;
-    t.scrollIntoView({ behavior: prefs.motion ? 'smooth' : 'auto', block: 'center' });
-    anim(t, [{ boxShadow: '0 0 0 0 rgba(255,138,101,0)' }, { boxShadow: '0 0 0 6px rgba(255,138,101,0.9)' }, { boxShadow: '0 0 0 0 rgba(255,138,101,0)' }], { duration: 1400, delay: 300 });
+    const all = $$(a.sel, root); if (!all.length) return;
+    all[0].scrollIntoView({ behavior: prefs.motion ? 'smooth' : 'auto', block: 'center' });
+    for (const t of all) anim(t, [{ boxShadow: '0 0 0 0 rgba(255,138,101,0)' }, { boxShadow: '0 0 0 6px rgba(255,138,101,0.9)' }, { boxShadow: '0 0 0 0 rgba(255,138,101,0)' }], { duration: 1400, delay: 300 });
 }
 // Live status updates must not wipe a half-typed password, so a section being typed in waits.
 function drawSection(id, { live = false } = {}) {
@@ -91,7 +88,7 @@ function keepFocus(redraw) {
     if (!sel || a.isConnected) return;
     const n = $(sel, root); if (n && !n.disabled) n.focus({ preventScroll: true });
 }
-function section(id) { return ({ libraries, access, searching, saving, storage, notifications, shelves, qbittorrent, vpn, privacy, device, system })[id](); }
+function section(id) { return ({ libraries, access, searching, ai, saving, storage, notifications, shelves, qbittorrent, vpn, privacy, device, system })[id](); }
 
 const row = (title, desc, control, extra = '') => `<div class="row"><div class="rt"><b>${title}</b>${desc ? `<span class="desc">${desc}</span>` : ''}${extra}</div>${control}</div>`;
 const note = text => `<span class="note">${icon('info', 16, 2.2)}<span>${text}</span></span>`;
@@ -105,61 +102,76 @@ function libraries() {
     const st = (libs && libs.list) || [];
     const by = Object.fromEntries(st.map(l => [l.id, l]));
     const off = new Set(sv().sources.off);
-    const answering = st.filter(l => !['annas', 'zlibrary', 'mobilism'].includes(l.id));
-    const needYou = st.filter(l => ['needsHuman', 'error'].includes(l.state) || (l.id === 'mobilism' && !libs.mobilism.login)).length;
+    const answering = st.filter(l => !['annas', 'zlibrary', 'welib', 'mobilism'].includes(l.id));
+    const down = answering.filter(l => l.state === 'error').length;
+    const cardState = (id, ok = 'Answering') => { const st = off.has(id) ? 'off' : (by[id] || {}).state || 'ok'; return st === 'ok' ? ok : STATE_TEXT[st][0]; };
     const links = sv().justLinks.ebooks.length + sv().justLinks.audiobooks.length;
     const a = libs ? libs.annas : {}, z = libs ? libs.zlib : {}, m = libs ? libs.mobilism : {};
-    const annasState = off.has('annas') ? 'Switched off' : a.needsVerify ? 'Needs a human' : 'Answering';
     const mirrorInfo = mirrorList('annas');
     const mirrors = mirrorInfo.length ? mirrorInfo.map(d => d.host) : ['annas-archive.gl', 'annas-archive.pk', 'annas-archive.gd'];
     const mirror = (a.mirror || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
     const order = mirror && mirrors.includes(mirror) ? [mirror, ...mirrors.filter(x => x !== mirror)] : mirrors;
-    const cardSwitch = (src, label) => `<button type="button" class="switch" role="switch" aria-checked="${!off.has(src) && !(src === 'mobilism' && !m.login)}" aria-label="${label} on or off" data-src="${src}"></button>`;
-    const zState = off.has('zlibrary') ? 'Switched off' : z.needsVerify ? 'Needs a human' : z.login ? (z.error ? 'Login failed' : 'Signed in') : 'Working as a guest';
-    const mState = off.has('mobilism') ? 'Switched off' : !m.login ? 'Off, needs a free account' : m.error ? 'Login failed' : 'Signed in';
+    const cardSwitch = (src, label) => `<button type="button" class="switch" role="switch" aria-checked="${!off.has(src)}" aria-label="${label} on or off" data-src="${src}"></button>`;
+    // Only while a library that is on waits for a person: once the check is passed there is nothing to open.
+    const asks = site => !off.has(site) && (by[site] || {}).state === 'needsHuman';
+    const verifyBtn = (site, colour) => (asks(site) ? `<button type="button" class="btn dark" data-act="verify" data-site="${site}" style="color:${colour}"${a.browser === false ? ' disabled' : ''}>Open verification view</button>` : '');
+    // Logged in is picked before there is a login to use: the form shows, and nothing changes until it is saved.
+    const mob = ui.mobilismForm ? 'login' : m.mode || 'off', mobWaits = ui.mobilismForm && !m.saved;
     return `<section class="sset" id="libraries" style="gap:10px">
         <h2 class="h-sec">Libraries</h2>
         <p class="lede" style="max-width:640px">Where RaveBSD asks when you search. These are third-party sites, so use them at your own risk. Your logins stay on this machine and are only ever sent to their own site.</p></section>
     <section aria-label="Needs attention" class="needcards" style="margin-top:20px">
-        <div class="pastel yellow on-paper" style="box-shadow:0 20px 50px rgba(255,213,74,0.25)">
-            <div class="ph"><span class="label" style="color:#6B4A00">${annasState}</span>${cardSwitch('annas', "Anna's Archive")}</div>
+        <div class="pastel yellow on-paper" data-lib="annas" style="box-shadow:0 20px 50px rgba(255,213,74,0.25)">
+            <div class="ph"><span class="label" style="color:#6B4A00">${cardState('annas')}</span>${cardSwitch('annas', "Anna's Archive")}</div>
             <b class="name">Anna's Archive</b>
-            <span class="desc" style="color:#4A3500">${a.needsVerify ? "It wants proof you're a person. RaveBSD won't solve that for you: open the server's browser here, pass the check yourself, and it's remembered." : 'Answering for now. If it starts asking for proof that you are a person, pass the check here and it is remembered.'}</span>
+            <span class="desc" style="color:#4A3500">${asks('annas') ? "It wants proof you're a person. RaveBSD won't solve that for you: open the server's browser here, pass the check yourself, and it's remembered." : 'Works without an account. If it starts asking for proof that you are a person, a button to pass the check appears here.'}</span>
             ${a.browser === false ? '<span class="desc" style="color:#4A3500;font-weight:700">The background browser is not installed, so the check cannot be opened. Use the image with the browser, or install Chromium.</span>' : ''}
-            <button type="button" class="btn dark" data-act="verify" ${a.browser === false ? ' disabled' : ''}>Open verification view</button>
+            ${verifyBtn('annas', 'var(--yellow)')}
             <span class="mirrors">${order.map((h, i) => { const st = (mirrorInfo.find(d => d.host === h) || {}).status; return `<span title="${st ? 'SLUM: ' + st : ''}"${st ? ` style="box-shadow:inset 0 0 0 2px ${MIRROR_COLOURS[st] || 'transparent'}"` : ''}>${i + 1} ${i ? '.' + h.split('.').pop() : esc(h)}</span>`; }).join('')}</span></div>
-        <form class="pastel mint on-paper" data-form="zlib" autocomplete="off">
-            <div class="ph"><span class="label" style="color:#0B5E43">${zState}</span>${cardSwitch('zlibrary', 'Z-Library')}</div>
+        <form class="pastel mint on-paper" data-lib="zlibrary" data-form="zlib" autocomplete="off">
+            <div class="ph"><span class="label" style="color:#0B5E43">${cardState('zlibrary', 'Signed in')}</span>${cardSwitch('zlibrary', 'Z-Library')}</div>
             <b class="name">Z-Library</b>
             <span class="desc" style="color:#0B4A36">Works without an account. Add yours for faster searches and direct downloads, within your daily limit.</span>
             ${z.error ? `<span class="err" style="color:#8A2A12">${esc(z.error)}</span>` : ''}
-            ${z.needsVerify ? `<span class="desc" style="color:#0B4A36">Its bot check wants proof you're a person. Pass it once in the server's browser and it's remembered.</span><button type="button" class="btn dark" data-act="verify" data-site="zlibrary" style="color:#5EEAB4"${a.browser === false ? ' disabled' : ''}>Open verification view</button>` : ''}
-            <label class="field">Email<input class="input priv" type="email" name="email" value="${esc(z.email || '')}" autocomplete="off"></label>
-            <label class="field">Password<input class="input" type="password" name="password" placeholder="${z.login ? 'Saved. Type to replace it.' : ''}" autocomplete="off"></label>
+            ${asks('zlibrary') ? `<span class="desc" style="color:#0B4A36">Its bot check wants proof you're a person. Pass it once in the server's browser and it's remembered.</span>${verifyBtn('zlibrary', '#5EEAB4')}` : ''}
+            <label class="field">Email<input class="input priv" type="email" name="email" value="${esc(z.email || '')}" autocomplete="off" required></label>
+            <label class="field">Password<input class="input" type="password" name="password" placeholder="${z.login ? 'Saved. Type to replace it.' : ''}" autocomplete="off"${z.login ? '' : ' required'}></label>
             <div class="btnrow"><button type="submit" class="btn dark" style="color:#5EEAB4;flex:1">Save login</button>${z.login ? '<button type="button" class="btn outline-ink" data-act="forget-zlib">Forget</button>' : ''}</div></form>
-        <form class="pastel lilac on-paper" data-form="mobilism" autocomplete="off">
-            <div class="ph"><span class="label" style="color:#3B2A80">${mState}</span>${cardSwitch('mobilism', 'Mobilism')}</div>
+        <div class="pastel sky on-paper" data-lib="welib">
+            <div class="ph"><span class="label" style="color:#0B4468">${cardState('welib')}</span>${cardSwitch('welib', 'WeLib')}</div>
+            <b class="name">WeLib</b>
+            <span class="desc" style="color:#0A3A59">${asks('welib') ? "Its bot check wants proof you're a person. Pass it in the server's browser and it's remembered." : 'Works without an account. It asks for a human check now and then, and allows only a few downloads before it wants an account.'}</span>
+            ${verifyBtn('welib', '#8FD0FF')}</div>
+        <form class="pastel lilac on-paper" data-lib="mobilism" data-form="mobilism" autocomplete="off">
+            <div class="ph"><span class="label" style="color:#3B2A80">${mobWaits ? 'Waits for your login' : mob === 'guest' && (by.mobilism || {}).state === 'guest' ? 'Asked as a guest' : cardState('mobilism')}</span>
+                <div class="tri" role="radiogroup" aria-label="How Mobilism is asked">${segBtns([['off', 'Off', false], ['guest', 'Logged out', false], ['login', 'Logged in', false]], mob, 'data-act="mobilism"')}</div></div>
             <b class="name">Mobilism</b>
-            <span class="desc" style="color:#2E2166">Only members can search it. Add a free account and it joins in.</span>
-            ${m.error ? `<span class="err" style="color:#8A2A12">${esc(m.error)}</span>` : ''}
-            <label class="field">Username<input class="input priv" name="username" value="${esc(m.username || '')}" autocomplete="off"></label>
-            <label class="field">Password<input class="input" type="password" name="password" placeholder="${m.login ? 'Saved. Type to replace it.' : ''}" autocomplete="off"></label>
-            <div class="btnrow"><button type="submit" class="btn dark" style="color:#B7A4FF;flex:1">Save and test</button>${m.login ? '<button type="button" class="btn outline-ink" data-act="forget-mobilism">Forget</button>' : ''}</div></form>
+            <span class="desc" style="color:#2E2166">${{
+                off: 'A forum with plenty of new eBooks and audiobooks. It can be asked with or without a free account.',
+                guest: 'Titles are looked up by how they start, which takes about half a minute. Audiobook searches do it by themselves; for eBooks, press Search Mobilism below the results.',
+                login: 'Searched together with your other libraries, through your free account. Its rules may not allow that, so use one you could do without.',
+            }[mob]}</span>
+            ${verifyBtn('mobilism', '#B7A4FF')}
+            ${mob !== 'login' ? '' : `${m.error ? `<span class="err" style="color:#8A2A12">${esc(m.error)}</span>` : ''}
+            <label class="field">Username<input class="input priv" name="username" value="${esc(m.username || '')}" autocomplete="off" required></label>
+            <label class="field">Password<input class="input" type="password" name="password" placeholder="${m.saved ? 'Saved. Type to replace it.' : ''}" autocomplete="off"${m.saved ? '' : ' required'}></label>
+            <div class="btnrow"><button type="submit" class="btn dark" style="color:#B7A4FF;flex:1">Save login</button>${m.saved ? '<button type="button" class="btn outline-ink" data-act="forget-mobilism">Forget</button>' : ''}</div>`}</form>
     </section>
     ${slumCard()}
-    <div class="libsum" style="margin-top:20px"><span class="dots"><span><i style="background:#5EEAB4"></i>${answering.filter(l => !off.has(l.id)).length} answering</span><span><i style="background:#FFD54A"></i>${needYou} need${needYou === 1 ? 's' : ''} you</span><span><i style="background:#B7A4FF"></i>${links} links</span></span>
+    ${agentCard()}
+    <div class="libsum" style="margin-top:20px"><span class="dots"><span><i style="background:#5EEAB4"></i>${answering.filter(l => !off.has(l.id)).length - down} answering</span>${down ? `<span><i style="background:#8F89C9"></i>${down} resting</span>` : ''}<span><i style="background:#B7A4FF"></i>${links} links</span></span>
         <button type="button" class="disclose" data-act="libs" aria-expanded="${ui.libsOpen}" aria-controls="libs-list">${ui.libsOpen ? 'Hide the list' : 'Manage libraries'}${chevron(16)}</button></div>
     ${ui.libsOpen ? `<div class="reveal" id="libs-list" style="display:flex;flex-direction:column;gap:40px;margin-top:20px">
         <section aria-label="Working libraries" class="sset" style="gap:16px">
-            <div class="items-h"><h3 class="h-sub" style="font-size:26px">Awake and answering <span class="count">${answering.filter(l => !off.has(l.id)).length}</span></h3><span class="desc" style="font-size:14px">Switch off any you never use and searches get quicker.</span></div>
+            <div class="items-h"><h3 class="h-sub" style="font-size:26px">Libraries RaveBSD searches <span class="count">${answering.filter(l => !off.has(l.id)).length}</span></h3><span class="desc" style="font-size:14px">Switch off any you never use. One that stops answering is left alone and tried again later, by itself.</span></div>
             <div class="libgrid">${answering.map(l => {
                 const info = l.info || '', colour = l.colour || '#FBF8FF';
                 const [stText, stCol] = STATE_TEXT[l.state] || STATE_TEXT.ok;
                 return `<div class="lib" style="border-top-color:${colour}"><div class="lh"><b>${esc(l.name)}</b>${sw(!off.has(l.id), l.name, `data-src="${l.id}"`)}</div>
-                    <span class="desc" style="font-size:14px">${esc(info)}</span><span class="lst" style="color:${stCol}">${stText}${l.ms != null && l.state !== 'off' ? ' · ' + (l.ms < 1000 ? l.ms + ' ms' : (l.ms / 1000).toFixed(1) + ' s') : ''}</span>${l.id === 'welib' && l.state === 'needsHuman' ? `<button type="button" class="btn outline xs" data-act="verify" data-site="welib" style="align-self:flex-start"${a.browser === false ? ' disabled' : ''}>Pass the check</button>` : ''}</div>`;
+                    <span class="desc" style="font-size:14px">${esc(info)}</span><span class="lst" style="color:${stCol}">${stText}${l.ms != null && l.state !== 'off' ? ' · ' + (l.ms < 1000 ? l.ms + ' ms' : (l.ms / 1000).toFixed(1) + ' s') : ''}</span></div>`;
             }).join('')}</div></section>
         <section aria-label="Link-only sites" class="sset" id="links" style="gap:16px">
-            <div class="items-h"><h3 class="h-sub" style="font-size:26px">Just links <span class="count">${links}</span></h3><span class="desc" style="font-size:14px">Sites we can only point you to. Your browser visits them, RaveBSD never does.</span></div>
+            <div class="items-h"><h3 class="h-sub" style="font-size:26px">Just links <span class="count">${links}</span></h3><span class="desc" style="font-size:14px">Sites RaveBSD cannot search reliably. They are offered under your results and open in your browser.</span></div>
             <div class="seg" role="radiogroup" aria-label="Which list">${segBtns([['ebooks', 'eBooks', false], ['audiobooks', 'Audiobooks', false]], ui.linksKind, 'data-act="linkskind"')}</div>
             <div class="linkpills">${sv().justLinks[ui.linksKind].map((l, i) => `<span class="jl" style="background:${PILL_COLOURS[i % 8]}" title="${esc(l.url)}">${esc(l.name)}<button type="button" aria-label="Remove ${esc(l.name)}" data-act="rmlink" data-i="${i}">×</button></span>`).join('') || '<span class="desc">No sites in this list.</span>'}</div>
             <form class="addsite" data-form="addlink"><label class="field">Name<input class="input" name="name" placeholder="My local library" required maxlength="60"></label>
@@ -169,6 +181,30 @@ function libraries() {
         </section></div>` : ''}
     <section class="sset" id="settings" style="margin-top:56px"><h2 class="h-sec">Preferences</h2></section>`;
 }
+
+// Downloads from pages.
+const agentCard = () => `<section class="card rows" id="fetching" style="margin-top:20px" aria-label="Downloads from pages">
+        ${row('Download from source pages', 'For results without a file link, RaveBSD opens the page in its own browser, waits out timers and presses the download button. It never signs in or pays, and asks you when a site wants proof of a person. Some sites do not allow this; whether to use it there is up to you.', swk('ai.clicks', sv().ai.clicks, 'Download from source pages'))}
+    </section>`;
+
+// ── AI ───────────────────────────────────────────────────────────────────────
+function ai() {
+    const x = (libs && libs.ai) || {}, on = sv().ai.enabled, gb = n => (n < 1e9 ? (n / 1e6).toFixed(0) + ' MB' : (n / 1e9).toFixed(1) + ' GB');
+    const say = { noEngine: 'The AI engine is not part of this install. It comes with the Docker image; elsewhere set LLAMA_SERVER to a llama-server file.',
+        downloading: `Downloading ${x.model}: ${gb(x.got || 0)} of ${gb(x.bytes || 0)}`, missing: x.error || 'The model is not here yet.', noRoom: `Not enough free memory right now (it needs about ${((x.needs || 0) / 1e9).toFixed(1)} GB), so only the rules are used.`,
+        ready: `${x.model} is ready.${x.lastMs ? ` Its last answer took ${(x.lastMs / 1000).toFixed(1)} s.` : ''}` }[x.state] || '';
+    return head('ai', 'AI') + `<div class="card rows">
+        ${row('Ask a small AI when a page is unclear', `Runs on this server, and nothing leaves it. Helps with unusual buttons, unclear authors and other languages. Switching it on downloads the model below (${gb(x.bytes || 0)}, Apache 2.0) from Hugging Face; it uses memory only while working, and none after five minutes.`, swk('ai.enabled', on, 'Ask a small AI'),
+            `${on && say ? `<span class="${x.error ? 'err' : 'desc'}" aria-live="polite">${esc(say)}</span>` : ''}${on && x.state === 'missing' ? '<button type="button" class="btn outline xs" data-act="ai-fetch" style="align-self:flex-start;margin-top:10px">Try again</button>' : ''}${x.hasModel ? '<button type="button" class="btn danger xs" data-act="ai-remove" style="align-self:flex-start;margin-top:10px">Remove the model</button>' : ''}`)}
+        ${row('Which model', '', seg('ai.model', [['auto', 'Auto'], ['low', 'Low-end'], ['high', 'Mid/high-end']], sv().ai.model, 'Which model'), `<span class="desc"><b>Auto</b> goes by this server's memory and processor. Here that is ${x.auto === 'high' ? 'Mid/high-end' : 'Low-end'}.</span>
+            <span class="desc"><b>Low-end</b> suits small and older machines: 533 MB to download, about 1 GB of memory, an answer in about a second. It leaves more pages and authors undecided.</span>
+            <span class="desc"><b>Mid/high-end</b> suits most home servers and gets clearly more of them right: 1.3 GB to download, about 2 GB of memory, twice the wait per answer.</span>
+            <span class="desc">Choosing another one downloads it and then removes the one before.</span>`)}
+        </div></section>`;
+}
+// While the model downloads, the card keeps count.
+let aiTimer = null;
+function watchAi() { clearTimeout(aiTimer); if (libs && libs.ai && libs.ai.state === 'downloading' && root.isConnected) aiTimer = setTimeout(() => reloadLibs({ live: true }).then(watchAi), 2000); }
 
 // The Just links list for the open tab differs from the one RaveBSD ships with.
 const linksChanged = () => { const d = sv().defaults && sv().defaults.justLinks; return !!d && JSON.stringify(sv().justLinks[ui.linksKind]) !== JSON.stringify(d[ui.linksKind]); };
@@ -204,7 +240,7 @@ function access() {
         <label class="field">Username<input class="input priv" name="username" value="${esc((app.session && app.session.username) || 'admin')}" autocomplete="username"></label>
         <label class="field">New password<input class="input" type="password" name="password" autocomplete="new-password" required minlength="8"></label>
         <label class="field">Once more<input class="input" type="password" name="password2" autocomplete="new-password" required></label>
-        <div style="flex:1 1 100%;display:flex;gap:12px"><button type="submit" class="btn yellow">${submit}</button><button type="button" class="btn outline" data-act="pw-cancel">Cancel</button></div></form>`;
+        <div class="btnrow" style="flex:1 1 100%"><button type="submit" class="btn yellow">${submit}</button><button type="button" class="btn outline" data-act="pw-cancel">Cancel</button></div></form>`;
     const modeRow = `<div class="row" style="flex-direction:column;align-items:stretch;gap:12px">
         <div class="rt" style="flex:none"><b>Who uses this RaveBSD</b><span class="desc">${forced ? 'Public, because PUBLIC_INSTANCE=1 is set on the server.' : esc(MODES.find(m => m[0] === mode)[2])}</span></div>
         <div class="seg" role="radiogroup" aria-label="Who uses it">${segBtns(MODES.map(([v, t]) => [v, t]), mode, 'data-act="mode"' + (forced ? ' disabled' : ''))}</div>
@@ -231,7 +267,7 @@ function access() {
     const keyRows = mode === 'public' ? '' : `<div class="row" style="flex-direction:column;align-items:stretch;gap:12px">
             <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 24px"><div class="rt"><b>API keys</b><span class="desc">For your scripts. Send one as <span class="mono" style="font-size:14px">X-API-Key</span> to <span class="mono" style="font-size:14px">/api/v1/search</span>.</span></div>
             <button type="button" class="btn yellow" data-act="key-new">Make a key</button></div>
-            ${ui.keyLabel ? `<form class="btnrow reveal" data-form="key"><input class="input" name="label" placeholder="What is it for? (Home Assistant)" maxlength="60" style="flex:1 1 220px" required><button type="submit" class="btn yellow">Make it</button></form>` : ''}
+            ${ui.keyLabel ? `<form class="btnrow reveal" data-form="key"><input class="input" name="label" placeholder="What is it for? (Home Assistant)" aria-label="What the key is for" maxlength="60" style="flex:1 1 220px" required><button type="submit" class="btn yellow">Make it</button></form>` : ''}
             ${ui.newKey ? `<div class="newkey reveal" role="status"><b>Copy it now. It is shown only once.</b><code>${esc(ui.newKey)}</code><div class="btnrow"><button type="button" class="btn dark sm" data-act="key-copy">Copy key</button><button type="button" class="btn outline-ink sm" data-act="key-done">Done</button></div></div>` : ''}
             ${keys.map(k => `<div class="keyrow"><b>${esc(k.label)}</b><span class="mono">${esc(k.prefix)}…${esc(k.suffix)}</span><span style="font-size:14px;color:var(--text2)">${k.lastUsed ? 'used ' + esc(ago(k.lastUsed)) : 'not used yet'}</span><button type="button" class="btn outline xs" data-act="key-revoke" data-id="${esc(k.id)}">Revoke</button></div>`).join('')}
         </div>`;
@@ -307,20 +343,17 @@ const SAMPLES = [
     ['ebook', 'Foundation (Asimov Isaac) [1951].mobi', { author: 'Isaac Asimov', title: 'Foundation', year: '1951', ext: 'mobi' }, 0.5],
     ['audiobook', 'The.Hobbit.Tolkien.64kbps/Part 03.mp3', { author: 'J. R. R. Tolkien', title: 'The Hobbit', year: '2011', narrator: 'Andy Serkis', ext: 'mp3', track: 3, trackCount: 19 }, -0.3],
 ];
+// The same steps as fileIt() in src/jobs.js, so this is where the files really end up.
 function previews() {
-    const s = sv().shelves;
+    const s = sv().shelves, opts = { tidy: s.tidy };
     return SAMPLES.map(([kind, was, b, rot]) => {
-        const dir = (kind === 'audiobook' ? s.audioDir : s.ebookDir).replace(/\/+$/, '');
-        const name = s.rename ? applyTemplate(kind === 'audiobook' ? s.audioTemplate : s.ebookTemplate, b, { tidy: s.tidy }) : (s.tidy ? was.replace(/_/g, ' ').replace(/\s*\(z-lib\.org\)/, '') : was);
+        const audio = kind === 'audiobook', dir = (audio ? s.audioDir : s.ebookDir).replace(/\/+$/, '');
+        const template = (audio ? s.audioTemplate : s.ebookTemplate).trim() || DEFAULT_TEMPLATES[kind];
+        const t = audio && trackPaths(template, b, opts);
+        const name = s.rename ? (t ? `${t.folder || safeSegment(b.title)}/${t.name(b.track, b.trackCount, b.ext)}` : applyTemplate(template, b, opts))
+            : audio ? was.split('/').map((x, i) => (i ? x : safeSegment(x))).join('/') : safeSegment(s.tidy ? tidyName(was) : was);
         return `<div class="slip" style="transform:rotate(${rot}deg)"><s>${esc(was)}</s><b>${priv(esc(dir))}/${esc(name)}</b></div>`;
     }).join('');
-}
-function folderLine() {
-    const f = ui.folders;
-    if (!f) return '<span class="desc" id="fline" style="font-size:14px">Checking the folders…</span>';
-    const bad = ['ebookDir', 'audioDir'].filter(k => !f[k].writable);
-    if (bad.length) return `<span class="err" id="fline">${bad.length > 1 ? 'The eBooks and audiobooks folders are' : bad[0] === 'ebookDir' ? 'The eBooks folder is' : 'The audiobooks folder is'} not writable. Check the volume in compose.yaml.</span>`;
-    return `<span class="ok" id="fline">Both writable · ${size(Math.min(f.ebookDir.free, f.audioDir.free)) || '0 KB'} free</span>`;
 }
 function shelves() {
     const s = sv().shelves;
@@ -328,7 +361,7 @@ function shelves() {
         <p class="desc" style="margin:0;font-size:16px;line-height:1.55">Everything RaveBSD fetches is renamed from what the search result knows (title, author, year, narrator), not from whatever the file was called, and filed here.</p>
         <div class="fields"><label class="field" style="flex-basis:280px">eBooks folder<input class="input mono priv" data-text="shelves.ebookDir" value="${esc(s.ebookDir)}" spellcheck="false"></label>
             <label class="field" style="flex-basis:280px">Audiobooks folder<input class="input mono priv" data-text="shelves.audioDir" value="${esc(s.audioDir)}" spellcheck="false"></label></div>
-        ${folderLine()}
+        ${folderLine(ui.folders, 'fline', ' style="font-size:14px"')}
         <div style="display:flex;flex-direction:column;gap:16px;padding-top:22px;border-top:1px solid rgba(255,255,255,0.12)">
             <label class="field">How eBooks are named<input class="input mono" data-text="shelves.ebookTemplate" data-tpl="ebookTemplate" value="${esc(s.ebookTemplate)}" spellcheck="false"></label>
             <label class="field">How audiobooks are named<input class="input mono" data-text="shelves.audioTemplate" data-tpl="audioTemplate" value="${esc(s.audioTemplate)}" spellcheck="false"></label>
@@ -337,7 +370,7 @@ function shelves() {
         <div class="rows subrows" style="border-top:1px solid rgba(255,255,255,0.12)">
             ${row('Rename and shelve after every download', 'Off keeps the name the file came with, still filed in the folders above.', swk('shelves.rename', s.rename, 'Rename and shelve after every download'))}
             ${row('Tidy up junk in names', 'Drops site tags like (z-lib.org), underscores and characters your disk rejects.', swk('shelves.tidy', s.tidy, 'Tidy up junk in names'))}
-            ${row('If it is already on the shelf', 'Same name after renaming.', `<span class="selwrap paper"><select data-sel="shelves.duplicate" aria-label="If it is already on the shelf">${[['skip', 'Skip it and say so'], ['both', 'Keep both'], ['replace', 'Replace it']].map(([v, l]) => `<option value="${v}"${s.duplicate === v ? ' selected' : ''}>${l}</option>`).join('')}</select>${chevron(14)}</span>`)}
+            ${row('If it is already on the shelf', 'The same file, or the same result again. Another edition with that name is kept beside it, unless you pick Replace it.', `<span class="selwrap paper"><select data-sel="shelves.duplicate" aria-label="If it is already on the shelf">${[['skip', 'Skip it and say so'], ['both', 'Keep both'], ['replace', 'Replace it']].map(([v, l]) => `<option value="${v}"${s.duplicate === v ? ' selected' : ''}>${l}</option>`).join('')}</select>${chevron(14)}</span>`)}
             ${row('Keep the downloads list when files move', 'If another app takes the files away, the entry stays, marked as moved. RaveBSD never goes looking for them.', swk('shelves.keepMoved', s.keepMoved, 'Keep the downloads list when files move'))}
         </div></div></section>`;
 }
@@ -437,37 +470,54 @@ async function patch(name, value, { quiet = true } = {}) {
         return true;
     } catch (e) { toast(e.message); return false; }
 }
+const saved = name => name.split('.').reduce((o, k) => o[k], sv());
 let fTimer;
 function checkFolders() {
     clearTimeout(fTimer);
     fTimer = setTimeout(async () => {
         const s = sv().shelves;
         try { ui.folders = await api('/api/folders', { body: { ebookDir: s.ebookDir, audioDir: s.audioDir } }); } catch (e) { ui.folders = null; }
-        const el = $('#fline'); if (el) el.outerHTML = folderLine();
+        const el = $('#fline'); if (el) el.outerHTML = folderLine(ui.folders, 'fline', ' style="font-size:14px"');
     }, 250);
 }
 async function testQbit(silent) {
     ui.qbStatus = null; if (!silent) drawSection('qbittorrent');
     ui.qbStatus = await api('/api/qbit/test', { body: {} }).catch(e => ({ ok: false, error: e.message }));
-    drawSection('qbittorrent');
+    // It can take a while to give up, and someone may be typing the right address by then: that stays.
+    const el = $('#sec-qbittorrent'); if (el) patchHtml(el, section('qbittorrent'));
 }
-async function reloadLibs() { libs = await api('/api/libraries').catch(() => libs); drawSection('libraries'); refreshStatus(); }
+async function reloadLibs(how) { libs = await api('/api/libraries').catch(() => libs); drawSection('libraries', how); drawSection('ai', how); refreshStatus(); }
 const formData = f => Object.fromEntries(new FormData(f).entries());
 
 async function onChange(e) {
     const t = e.target;
     if (t.dataset.text) {
         // Folder paths and naming templates save when the box is left.
-        if (await patch(t.dataset.text, t.value, { quiet: false })) { if (t.dataset.text.endsWith('Dir')) checkFolders(); $('#previews').innerHTML = previews(); }
+        const typed = t.value;
+        if (await patch(t.dataset.text, typed, { quiet: false })) {
+            if (t.value === typed) t.value = saved(t.dataset.text); // a blank one is back to the usual
+            if (t.dataset.text.endsWith('Dir')) checkFolders();
+            $('#previews').innerHTML = previews();
+        }
         return;
     }
-    if (t.dataset.num) { const v = Number(t.value); if (Number.isFinite(v)) { await patch(t.dataset.num, v, { quiet: false }); t.value = t.dataset.num.split('.').reduce((o, k) => o[k], sv()); } return; }
-    if (t.dataset.sel) return patch(t.dataset.sel, t.value, { quiet: false });
+    if (t.dataset.num) {
+        const v = t.value.trim() ? Number(t.value) : NaN, ok = Number.isFinite(v) && await patch(t.dataset.num, v);
+        t.value = saved(t.dataset.num);
+        if (ok) toast(Number(t.value) === v ? 'Saved' : `Set to ${t.value}, the nearest it can be`); else if (!Number.isFinite(v)) toast('That needs a number');
+        return;
+    }
+    if (t.dataset.sel) { if (!(await patch(t.dataset.sel, t.value, { quiet: false }))) t.value = saved(t.dataset.sel); return; }
     if (t.dataset.act === 'restore' && t.files[0]) {
         const text = await t.files[0].text();
+        t.value = ''; // so the same file can be picked again
         let data; try { data = JSON.parse(text); } catch (err) { toast('That file is not a RaveBSD backup'); return; }
-        if (!(await confirmBox('Restore this backup?', 'Settings, saved logins, the shelf list and stats are replaced with the ones in the file. Books on disk are not touched.', 'Restore', false))) { t.value = ''; return; }
-        try { await api('/api/restore', { body: data }); toast('Restored'); setTimeout(() => location.reload(), 600); } catch (err) { toast(err.message); }
+        if (!(await confirmBox('Restore this backup?', 'Settings, saved logins, the shelf list and stats are replaced with the ones in the file. Books on disk are not touched.', 'Restore', false))) return;
+        try {
+            const { left } = await api('/api/restore', { body: data });
+            toast(left ? `Restored. ${plural(left, 'book')} in the file ${left === 1 ? 'is' : 'are'} outside this server's shelf folders and stayed off the list.` : 'Restored');
+            setTimeout(() => location.reload(), left ? 6000 : 600);
+        } catch (err) { toast(err.message); }
     }
 }
 function onInput(e) {
@@ -494,6 +544,7 @@ async function click(e) {
         if (key === 'qbit.enabled') { drawSection('qbittorrent'); if (on) testQbit(true); }
         if (key.startsWith('vpn.')) { await refreshStatus(); drawSection('vpn'); }
         if (key.startsWith('shelves.')) $('#previews').innerHTML = previews();
+        if (key === 'ai.enabled') { await reloadLibs(); watchAi(); }
         if (key === 'sources.slum') { await refreshStatus(); drawSection('libraries'); }
         return;
     }
@@ -509,6 +560,7 @@ async function click(e) {
         const key = t.dataset.seg, v = t.dataset.v;
         if (await patch(key, v)) {
             if (key === 'searching.view') prefs.view = v;
+            if (key === 'ai.model') { await reloadLibs(); return watchAi(); }
             const g = t.parentElement; keepFocus(() => { g.innerHTML = segBtns([...g.children].map(b => [b.dataset.v, b.textContent.trim()]), v, `data-seg="${key}"`); });
         }
         return;
@@ -517,7 +569,7 @@ async function click(e) {
         const id = t.dataset.src, on = t.getAttribute('aria-checked') !== 'true';
         const off = new Set(sv().sources.off); on ? off.delete(id) : off.add(id);
         t.setAttribute('aria-checked', on);
-        if (await patch('sources.off', [...off])) reloadLibs();
+        if (await patch('sources.off', [...off])) reloadLibs(); else t.setAttribute('aria-checked', !on);
         return;
     }
     switch (t.dataset.act) {
@@ -529,33 +581,40 @@ async function click(e) {
         }
         case 'mode': {
             if (t.dataset.v === sv().access.mode) return;
-            try {
-                app.settings = await api('/api/mode', { body: { mode: t.dataset.v } });
-                app.session.mode = t.dataset.v;
-                bus.dispatchEvent(new CustomEvent('settings', { detail: app.settings }));
-                await refreshStatus();
-                toast({ private: 'Just me', family: 'Friends and family', public: 'Public' }[t.dataset.v] + ' mode is on');
-                return drawSection('access');
-            } catch (err) { return toast(err.message); }
+            app.settings = await api('/api/mode', { body: { mode: t.dataset.v } });
+            app.session.mode = t.dataset.v;
+            bus.dispatchEvent(new CustomEvent('settings', { detail: app.settings }));
+            await refreshStatus();
+            toast({ private: 'Just me', family: 'Friends and family', public: 'Public' }[t.dataset.v] + ' mode is on');
+            return drawSection('access');
         }
         case 'user-pw': ui.userPw = ui.userPw === t.dataset.id ? null : t.dataset.id; return drawSection('access');
         case 'user-rm': {
             const u = (sv().access.users || []).find(x => x.id === t.dataset.id); if (!u) return;
             if (!(await confirmBox(`Remove ${u.username}?`, 'They are signed out everywhere. What they downloaded stays on the shelf.', 'Remove'))) return;
-            try { app.settings = await api('/api/users/' + u.id, { method: 'DELETE' }); drawSection('access'); toast('Account removed'); } catch (err) { toast(err.message); }
-            return;
+            app.settings = await api('/api/users/' + u.id, { method: 'DELETE' }); drawSection('access'); return toast('Account removed');
         }
         case 'mypw': ui.myPw = !ui.myPw; drawSection('device'); { const f = ui.myPw && $('[data-form="mypw"] [name=current]'); if (f) f.focus(); } return;
-        case 'admin-login': return login({ asAdmin: true });
         case 'sessions-end': {
             if (!(await confirmBox('Sign out everywhere?', 'Every device signed in to RaveBSD is signed out, for every account. This browser stays signed in.', 'Sign out everywhere'))) return;
-            try { await api('/api/sessions/end', { method: 'POST' }); toast('Everyone else is signed out'); } catch (err) { toast(err.message); }
-            return;
+            await api('/api/sessions/end', { method: 'POST' }); return toast('Everyone else is signed out');
         }
         case 'verify': { const site = t.dataset.site || 'annas'; return openVerify(ok => { toast(ok ? `Check passed. ${CHECK_NAMES[site]} answers again.` : 'Not passed yet'); reloadLibs(); }, site); }
+        case 'ai-fetch': await api('/api/ai', { body: { action: 'fetch' } }); await reloadLibs(); return watchAi();
+        case 'ai-remove': if (!(await confirmBox('Remove the model?', 'The AI is switched off as well. Switching it on again downloads the model anew.', 'Remove'))) return; if (sv().ai.enabled) await patch('ai.enabled', false); await api('/api/ai', { body: { action: 'remove' } }); toast('Model removed'); return reloadLibs();
         case 'forget-zlib': case 'forget-mobilism': {
             const src = t.dataset.act.slice(7);
             await api('/api/creds', { body: { [src === 'zlib' ? 'zlib' : 'mobilism']: null } }); toast('Login removed'); return reloadLibs();
+        }
+        case 'mobilism': {
+            const v = t.dataset.v, off = sv().sources.off.filter(id => id !== 'mobilism');
+            if (t.getAttribute('aria-checked') === 'true') return;
+            for (const b of t.parentElement.children) b.setAttribute('aria-checked', b === t);
+            ui.mobilismForm = v === 'login' && !libs.mobilism.saved;
+            if (ui.mobilismForm) { drawSection('libraries', { live: true }); return $('[data-form=mobilism] [name=username]').focus(); }
+            if (v !== 'off') await patch('ai.guest', v === 'guest');
+            await patch('sources.off', v === 'off' ? [...off, 'mobilism'] : off);
+            return reloadLibs();
         }
         case 'libs': ui.libsOpen = !ui.libsOpen; return drawSection('libraries');
         case 'slum-check': t.disabled = true; await api('/api/slum', { method: 'POST' }).catch(() => {}); await refreshStatus(); return drawSection('libraries');
@@ -569,7 +628,7 @@ async function click(e) {
             const on = app.status && app.status.passwordOn;
             if (on) {
                 if (!(await confirmBox('Switch the password off?', 'Anyone who can reach this address will be able to use RaveBSD without signing in.', 'Switch off'))) return;
-                await api('/api/password', { body: { on: false } }); await refreshStatus(); return drawSection('access');
+                await api('/api/password', { body: { on: false } }); await refreshSession(); await refreshStatus(); return drawSection('access');
             }
             ui.pwOpen = ui.pwOpen === 'on' ? false : 'on'; drawSection('access');
             const f = $('[data-form="password"] [name=password]'); if (f) f.focus();
@@ -597,12 +656,12 @@ async function click(e) {
         case 'qbtest': {
             // Test what is in the form, saving it first so the test and the setting agree.
             const f = $('[data-form="qbit"]');
-            await saveQbit(f, true);
-            return testQbit(false);
+            if (await saveQbit(f, true)) await testQbit(false);
+            return;
         }
         case 'vpn-open': ui.vpnOpen = !ui.vpnOpen; return drawSection('vpn');
         case 'vpn-check': ui.vpnBusy = true; drawSection('vpn'); await api('/api/vpn/check', { method: 'POST' }).catch(() => {}); ui.vpnBusy = false; await refreshStatus(); return drawSection('vpn');
-        case 'vpn-switch': ui.vpnBusy = true; drawSection('vpn'); try { await api('/api/vpn/switch', { method: 'POST' }); toast('Switched exit server'); } catch (err) { toast(err.message); } ui.vpnBusy = false; await refreshStatus(); return drawSection('vpn');
+        case 'vpn-switch': ui.vpnBusy = true; drawSection('vpn'); try { const v = await api('/api/vpn/switch', { method: 'POST' }); toast(v.up ? 'Switched exit server' : v.error); } catch (err) { toast(err.message); } ui.vpnBusy = false; await refreshStatus(); return drawSection('vpn');
         case 'update': ui.update = await api('/api/update').catch(() => ({ error: 'Could not check' })); return drawSection('system');
         case 'adv-open': ui.advOpen = !ui.advOpen; if (ui.advOpen && ui.browser == null) api('/api/browser').then(r => { ui.browser = r.ready; ui.browserSandboxed = r.sandboxed; drawSection('system'); }); return drawSection('system');
         case 'conn': ui.conn = await api('/api/connection').catch(() => ({ online: false })); return drawSection('system');
@@ -614,65 +673,62 @@ async function click(e) {
 async function saveQbit(f, quiet) {
     const d = formData(f);
     if (!d.password) delete d.password;
-    try { app.settings = await api('/api/settings', { body: { qbit: d } }); if (!quiet) toast('Saved'); } catch (e) { toast(e.message); }
+    try { app.settings = await api('/api/settings', { body: { qbit: d } }); if (!quiet) toast('Saved'); return true; } catch (e) { toast(e.message); return false; }
 }
 
-// Forms submit through one listener; it only acts while the Settings page is showing.
-{
-    document.addEventListener('submit', async e => {
-        const f = e.target.closest('[data-form]');
-        if (!f || !root || !root.contains(f)) return;
-        e.preventDefault();
-        const d = formData(f);
-        switch (f.dataset.form) {
-            case 'zlib': case 'mobilism': {
-                const btn = $('button[type=submit]', f); btn.disabled = true;
-                try { libs = await api('/api/creds', { body: { [f.dataset.form]: d } }); toast(f.dataset.form === 'mobilism' ? 'Saved. It joins the next search.' : 'Login saved'); }
-                catch (err) { toast(err.message); }
-                drawSection('libraries'); refreshStatus();
-                return;
-            }
-            case 'addlink': {
-                if (!d.url.includes('{q}')) { toast('Put {q} in the address where the search words go'); return; }
-                if (!/^https?:\/\//i.test(d.url)) { toast('The address has to start with http:// or https://'); return; }
-                const list = [...sv().justLinks[ui.linksKind], { name: d.name.trim(), url: d.url.trim() }];
-                if (await patch('justLinks.' + ui.linksKind, list)) { drawSection('libraries'); toast('Added'); }
-                return;
-            }
-            case 'password': {
-                if (d.password !== d.password2) { toast('The two passwords are different'); return; }
-                try { await api('/api/password', { body: { on: true, username: d.username, password: d.password } }); ui.pwOpen = false; await refreshSettings(); await refreshStatus(); toast('Password saved. Other browsers are signed out.'); drawSection('access'); drawSection('system'); }
-                catch (err) { toast(err.message); }
-                return;
-            }
-            case 'user': {
-                try { app.settings = await api('/api/users', { body: { username: d.username, password: d.password, role: d.role } }); drawSection('access'); toast('Account added'); }
-                catch (err) { toast(err.message); }
-                return;
-            }
-            case 'userpw': {
-                try { app.settings = await api('/api/users/' + f.dataset.id + '/password', { body: { password: d.password } }); ui.userPw = null; drawSection('access'); toast('Password set. They are signed out until they use it.'); }
-                catch (err) { toast(err.message); }
-                return;
-            }
-            case 'mypw': {
-                if (d.password !== d.password2) { toast('The two passwords are different'); return; }
-                try { await api('/api/me/password', { body: { current: d.current, password: d.password } }); ui.myPw = false; drawSection('device'); toast('Password changed. Your other browsers are signed out.'); }
-                catch (err) { toast(err.message); }
-                return;
-            }
-            case 'key': {
-                try { const r = await api('/api/keys', { body: { label: d.label } }); ui.newKey = r.key; ui.keyLabel = false; await refreshSettings(); drawSection('access'); }
-                catch (err) { toast(err.message); }
-                return;
-            }
-            case 'qbit': await saveQbit(f, false); return testQbit(false);
-            case 'vpn': {
-                if (!d.apiKey) delete d.apiKey;
-                try { app.settings = await api('/api/settings', { body: { vpn: d } }); toast('Saved'); await api('/api/vpn/check', { method: 'POST' }).catch(() => {}); await refreshStatus(); drawSection('vpn'); }
-                catch (err) { toast(err.message); }
-                return;
-            }
+// Forms submit through one listener; it only acts while the Settings page is showing. A failure ends as a message here too.
+document.addEventListener('submit', e => {
+    const f = e.target.closest('[data-form]');
+    if (!f || !root || !root.contains(f)) return;
+    e.preventDefault();
+    submit(f).catch(err => toast(err.message));
+});
+async function submit(f) {
+    const d = formData(f);
+    switch (f.dataset.form) {
+        case 'zlib': case 'mobilism': {
+            const btn = $('button[type=submit]', f); btn.disabled = true;
+            try { libs = await api('/api/creds', { body: { [f.dataset.form]: d } }); const x = libs[f.dataset.form] || {}; if (f.dataset.form === 'mobilism') ui.mobilismForm = false; toast(x.needsVerify ? 'Saved. It wants proof that you are a person first.' : libs.silent ? 'Saved. It did not answer just now, so the next search tries it.' : x.error ? 'Saved, but the login was refused' : 'Logged in'); app.settings = await api('/api/settings'); }
+            catch (err) { toast(err.message); }
+            drawSection('libraries'); refreshStatus();
+            return;
         }
-    });
+        case 'addlink': {
+            if (!d.url.includes('{q}')) { toast('Put {q} in the address where the search words go'); return; }
+            if (!/^https?:\/\//i.test(d.url)) { toast('The address has to start with http:// or https://'); return; }
+            const list = [...sv().justLinks[ui.linksKind], { name: d.name.trim(), url: d.url.trim() }];
+            if (!(await patch('justLinks.' + ui.linksKind, list))) return;
+            if (sv().justLinks[ui.linksKind].length < list.length) { toast(list.length > 100 ? 'That is the most sites a list can hold' : 'That address cannot be used. Check it for spaces.'); return; }
+            drawSection('libraries'); toast('Added');
+            return;
+        }
+        case 'password': {
+            if (d.password !== d.password2) { toast('The two passwords are different'); return; }
+            await api('/api/password', { body: { on: true, username: d.username, password: d.password } }); ui.pwOpen = false; await refreshSession(); await refreshSettings(); await refreshStatus(); toast('Password saved. Other browsers are signed out.'); drawSection('access'); drawSection('system');
+            return;
+        }
+        case 'user': {
+            app.settings = await api('/api/users', { body: { username: d.username, password: d.password, role: d.role } }); drawSection('access'); toast('Account added');
+            return;
+        }
+        case 'userpw': {
+            app.settings = await api('/api/users/' + f.dataset.id + '/password', { body: { password: d.password } }); ui.userPw = null; drawSection('access'); toast('Password set. They are signed out until they use it.');
+            return;
+        }
+        case 'mypw': {
+            if (d.password !== d.password2) { toast('The two passwords are different'); return; }
+            await api('/api/me/password', { body: { current: d.current, password: d.password } }); ui.myPw = false; drawSection('device'); toast('Password changed. Your other browsers are signed out.');
+            return;
+        }
+        case 'key': {
+            const r = await api('/api/keys', { body: { label: d.label } }); ui.newKey = r.key; ui.keyLabel = false; await refreshSettings(); drawSection('access');
+            return;
+        }
+        case 'qbit': if (await saveQbit(f, false)) await testQbit(false); return;
+        case 'vpn': {
+            if (!d.apiKey) delete d.apiKey;
+            app.settings = await api('/api/settings', { body: { vpn: d } }); toast('Saved'); await api('/api/vpn/check', { method: 'POST' }).catch(() => {}); await refreshStatus(); drawSection('vpn');
+            return;
+        }
+    }
 }
